@@ -342,25 +342,50 @@ def test_console_settings_and_overview_for_dual_subscription(tmp_path: Path):
         c.close()
 
 
-def test_painter_switches_to_backup_provider_when_primary_paused(tmp_path: Path, monkeypatch):
-    """主 AGY 暂停且备 Codex 可用时，ImageGen 画师工厂自动选择 Codex 画师。"""
-    chosen: list[str] = []
-    monkeypatch.setattr(
-        "companion.skills.builtin.AgyBackend.from_agy",
-        lambda *a, **kw: chosen.append("agy") or object(),
-    )
+def test_painter_defaults_codex_first_with_agy_backup_and_failover(tmp_path: Path, monkeypatch):
+    """绘图默认优先 Codex、AGY 留作备用：主画师失败或 429 时自动切备用画师重试成功。"""
+    calls: list[str] = []
+    out_codex = tmp_path / "codex.png"
+    out_agy = tmp_path / "agy.png"
+    out_codex.write_bytes(b"png-codex")
+    out_agy.write_bytes(b"png-agy")
+
+    class StubPainter:
+        def __init__(self, tag: str, *, fail: bool = False):
+            self.tag = tag
+            self.fail = fail
+            self.closed = False
+
+        def generate_image(self, prompt: str, references=()):
+            del references
+            calls.append(self.tag)
+            if self.fail:
+                from companion.models.openai_compat import ModelError
+
+                raise ModelError(f"{self.tag} 429 quota exhausted", retryable=True)
+            return (out_codex if self.tag == "codex" else out_agy), prompt
+
+        def close(self) -> None:
+            self.closed = True
+
+    codex_fail = False
+    agy_fail = False
     monkeypatch.setattr(
         "companion.skills.builtin.CodexAppServerBackend.from_codex",
-        lambda *a, **kw: chosen.append("codex") or object(),
+        lambda *a, **kw: StubPainter("codex", fail=codex_fail),
+    )
+    monkeypatch.setattr(
+        "companion.skills.builtin.AgyBackend.from_agy",
+        lambda *a, **kw: StubPainter("agy", fail=agy_fail),
     )
 
     cfg = Config(root=tmp_path)
-    cfg.models.subscription.provider = "agy"
-    cfg.models.subscription.backup_provider = "codex"
+    cfg.models.subscription.provider = "agy"  # 即使聊天主通道走 AGY
+    assert cfg.skills.image.provider == "codex"
+    assert cfg.skills.image.backup_provider == "agy"
 
     agy_sub = _make_agy(tmp_path, name="subscription")
-    codex_bak = _make_codex(tmp_path, name="backup_subscription")
-    gw = ModelGateway(subscription=agy_sub, backup_subscription=codex_bak)
+    gw = ModelGateway(subscription=agy_sub)
     try:
         skills = {
             s.name: s
@@ -373,11 +398,72 @@ def test_painter_switches_to_backup_provider_when_primary_paused(tmp_path: Path,
             )
         }
         image_skill = skills["image"]
-        image_skill._make_painter()  # type: ignore[attr-defined]
-        assert chosen == ["agy"]
+        painter = image_skill._make_painter()  # type: ignore[attr-defined]
+        try:
+            # 1. 默认优先 Codex
+            path, _ = painter.generate_image("画一朵小花")
+            assert path == out_codex and calls == ["codex"]
 
-        gw._pause_subscription(datetime.now(UTC))
-        image_skill._make_painter()  # type: ignore[attr-defined]
-        assert chosen == ["agy", "codex"]
+            # 2. Codex 失败时自动回退到 AGY 备用画师
+            codex_fail = True
+            painter.close()
+            calls.clear()
+            path2, _ = painter.generate_image("画一只小猫")
+            assert path2 == out_agy and calls == ["codex", "agy"]
+        finally:
+            painter.close()
+
+        # 3. 切为 provider="agy", backup_provider="codex" 且 AGY 单独 429 时，自动切 Codex 重试
+        cfg.skills.image.provider = "agy"
+        cfg.skills.image.backup_provider = "codex"
+        codex_fail = False
+        agy_fail = True
+        calls.clear()
+        skills2 = {
+            s.name: s
+            for s in build_skills(
+                cfg,
+                gw,
+                ReminderBook(tmp_path / "r2.json"),
+                EventLog(tmp_path / "e2.jsonl"),
+                MediaStore(tmp_path / "m2"),
+            )
+        }
+        painter2 = skills2["image"]._make_painter()  # type: ignore[attr-defined]
+        try:
+            path3, _ = painter2.generate_image("画星空")
+            assert path3 == out_codex and calls == ["agy", "codex"]
+        finally:
+            painter2.close()
     finally:
         gw.close()
+
+
+def test_find_brain_image_allows_registered_subagent_and_blocks_unrelated_session(tmp_path: Path):
+    """AGY image-generator 子代理落盘在 brain/<subagent_id>/ 时应安全放行，未登记目录严格拒绝。"""
+    from companion.models.agy_backend import _find_brain_image
+
+    brain_root = tmp_path / "brain"
+    main_sid = "main-sess-1"
+    sub_sid = "sub-agent-2"
+    other_sid = "other-sess-3"
+
+    sub_meta = brain_root / main_sid / ".system_generated" / "subagents"
+    sub_meta.mkdir(parents=True)
+    (sub_meta / f"{sub_sid}.json").write_text("{}", encoding="utf-8")
+
+    (brain_root / sub_sid).mkdir(parents=True)
+    sub_img = brain_root / sub_sid / "cat.png"
+    sub_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    (brain_root / other_sid).mkdir(parents=True)
+    other_img = brain_root / other_sid / "secret.png"
+    other_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # 1. 指向未登记的其他会话目录时，不采用该 URI（回退命中本会话登记的子代理图）
+    found = _find_brain_image(brain_root, main_sid, f"见 file:///{other_img.as_posix()}")
+    assert found == sub_img.resolve()
+
+    # 2. 删掉子代理图后，指向未登记会话的 URI 必须返回 None（拒绝越界）
+    sub_img.unlink()
+    assert _find_brain_image(brain_root, main_sid, f"见 file:///{other_img.as_posix()}") is None

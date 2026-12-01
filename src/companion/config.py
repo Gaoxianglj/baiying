@@ -318,9 +318,11 @@ class SearchSkillConfig(_Section):
 
 
 class ImageSkillConfig(_Section):
-    """生图：Codex 内置生图（只用 GPT 订阅；额度用尽时暂停）。私聊不限，群聊共享限额。"""
+    """生图：默认优先 Codex 内置生图，AGY 留作备用（两者均失败时暂停）。私聊不限，群聊共享限额。"""
 
     enabled: bool = True
+    provider: Literal["codex", "agy", "auto"] = "codex"  # 优先画图引擎；auto = 跟随主聊天底座
+    backup_provider: Literal["none", "codex", "agy"] = "agy"  # 主画图引擎触限或失败时的备用引擎
     group_limit: int = 5  # 所有群加起来，每个窗口最多画几张
     group_window_minutes: float = 20.0
     timeout_seconds: float = 600.0  # 实测偶尔要近 4 分钟（2026-10-26），原来的 300 秒太紧

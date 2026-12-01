@@ -215,7 +215,8 @@ def test_builtin_and_companion_wire_agy_painter_and_life(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     (tmp_path / "config.toml").write_text(
-        f'[models.subscription]\nprovider = "agy"\nagy_command = "{fake_exe.as_posix()}"\n',
+        f'[models.subscription]\nprovider = "agy"\nagy_command = "{fake_exe.as_posix()}"\n'
+        '[skills.image]\nprovider = "agy"\nbackup_provider = "none"\n',
         encoding="utf-8",
     )
     init_memory(MemoryLayout(tmp_path / "data" / "memory"), "白璎", git=False)
@@ -225,8 +226,9 @@ def test_builtin_and_companion_wire_agy_painter_and_life(tmp_path, monkeypatch):
         img_skill = next(s for s in c.skills.all if s.name == "image")
         assert img_skill.enabled() is True
         painter = img_skill._make_painter()  # type: ignore[misc]
-        assert isinstance(painter, AgyBackend)
-        assert painter.app_data_dir == "baiying-agy-image"
+        inner = painter._factory("agy")
+        assert isinstance(inner, AgyBackend)
+        assert inner.app_data_dir == "baiying-agy-image"
 
         assert c.activities.available is True
         life_b = c.activities._make()  # type: ignore[misc]

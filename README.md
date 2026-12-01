@@ -87,7 +87,7 @@ uv run ruff check .
 - **何时轮换新线程**：仅在每日凌晨睡眠总结（先强制分批整理全部会话并提交游标，成功后轮换）、主动 `/忘掉` 记忆或控制台手动修改自我档案/熟络度/解除约定时开启新一轮线程；后台任务线程始终独立，不受聊天轮换影响。
 - **跨聊天共享与兜底保留**：私聊与群聊共享长期记忆，并可即时回忆近 24 小时其他聊天的相关普通消息（最多 6 条，标明来源且不授予跨聊工具权限）。记忆抽取、反思、看图、屏幕与剪贴板仍走独立临时会话；GPT 订阅额度触顶时自动切到 DeepSeek 兜底 API，保留完整无状态提示词，切回主通道时自动同步缺口期间的对话。
 - **底座边界约束**：`codex app-server` 通过独立 `codex_home`（可在 `config.local.toml` 指定如 `data/run/codex-home`）隔离运行；`agy acp` 通过相对目录 `--app-data-dir`（默认 `~/.gemini/baiying-agy`）与官方 `permissions.deny` 规则隔离运行，关闭底座自带记忆、外部 MCP、命令行与联网；并在底座指令中约束即使面对代码或运维提问也不切回编程助手模式。
-- **双订阅底座与互备**：在 `config.local.toml` 或控制台「设置」中可将 `models.subscription.provider` 切换为 `codex` 或 `agy`（默认模型 `gemini-4-hydrogen` + `medium` 思考强度，均可调），并支持配置 `models.subscription.backup_provider`（`none` / `codex` / `agy`）在主订阅触限后自动接力备用订阅，再回落 DeepSeek；切换底座时通过会话 `policy` 哈希自动退休旧线程并由近 24 小时事件安全重建。另提供 `models.subscription.group_chat_backend`（`auto` / `subscription` / `fallback`）随时将群聊分流至兜底 API。主人电脑助手固定走 Codex 沙箱引擎与主聊天解耦，群聊沙箱助手（`GroupAgent`）代码层硬性禁用 AGY 订阅。
+- **双订阅底座与互备**：在 `config.local.toml` 或控制台「设置」中可将 `models.subscription.provider` 切换为 `codex` 或 `agy`（默认模型 `gemini-4-hydrogen` + `medium` 思考强度，均可调），并支持配置 `models.subscription.backup_provider`（`none` / `codex` / `agy`）在主订阅触限后自动接力备用订阅，再回落 DeepSeek；切换底座时通过会话 `policy` 哈希自动退休旧线程并由近 24 小时事件安全重建。另提供 `models.subscription.group_chat_backend`（`auto` / `subscription` / `fallback`）随时将群聊分流至兜底 API。绘图（`skills.image.provider` / `backup_provider`）默认优先走 Codex、AGY 留作备用并在失败/触限时自动接力；主人电脑助手固定走 Codex 沙箱引擎与主聊天解耦，群聊沙箱助手（`GroupAgent`）代码层硬性禁用 AGY 订阅。
 - **群聊自然接话**：群内未 `@` 但句首/句末点名（如“白璎……”）直接回应，句中提及按上下文顺手判断是否接话；合并转发记录与图片 OCR 中出现的名字不会误触发点名。
 
 ## 统一约定系统

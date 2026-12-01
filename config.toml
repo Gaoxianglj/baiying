@@ -29,3 +29,8 @@ native_tools = true
 base_url = "https://api.deepseek.com"
 # model = ""  # 以 DeepSeek 文档当前列出的模型名为准，可写在 config.local.toml 或 .env
 monthly_budget_usd = 20
+
+[skills.image]
+# 绘图优先走 Codex，AGY 留作备用（触限或失败时自动切换）；也可在控制台调整
+provider = "codex"
+backup_provider = "agy"

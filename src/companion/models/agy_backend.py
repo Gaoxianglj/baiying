@@ -190,18 +190,41 @@ def _is_generated_image(path: Path, brain_dir: Path) -> bool:
     return not any(p in {".user_uploaded", ".system_generated"} for p in rel.parts)
 
 
-def _find_brain_image(brain_dir: Path, reply: str) -> Path | None:
-    if not brain_dir.is_dir():
+def _allowed_brain_dirs(brain_root: Path, session_id: str) -> list[Path]:
+    """仅允许主会话 `brain/<session_id>/` 及本会话登记的 `subagents/*.json` 对应目录。"""
+    resolved_root = brain_root.resolve()
+    dirs: list[Path] = []
+    main_dir = (resolved_root / session_id).resolve()
+    if main_dir.is_relative_to(resolved_root) and main_dir.is_dir():
+        dirs.append(main_dir)
+    sub_meta = main_dir / ".system_generated" / "subagents"
+    if sub_meta.is_dir():
+        for meta_file in sub_meta.glob("*.json"):
+            sub_id = meta_file.stem.strip()
+            if not sub_id or "/" in sub_id or "\\" in sub_id or ".." in sub_id:
+                continue
+            sub_dir = (resolved_root / sub_id).resolve()
+            if sub_dir.is_relative_to(resolved_root) and sub_dir.is_dir() and sub_dir not in dirs:
+                dirs.append(sub_dir)
+    return dirs
+
+
+def _find_brain_image(brain_root: Path, session_id: str, reply: str) -> Path | None:
+    allowed_dirs = _allowed_brain_dirs(brain_root, session_id)
+    if not allowed_dirs:
         return None
-    resolved_brain = brain_dir.resolve()
     for match in _FILE_URI_RE.finditer(reply):
         cand = _decode_file_uri(match.group(1))
-        if cand is not None and _is_generated_image(cand, resolved_brain):
+        if cand is not None and any(_is_generated_image(cand, d) for d in allowed_dirs):
             return cand.resolve()
-    direct = [p for p in brain_dir.iterdir() if _is_generated_image(p, resolved_brain)]
+    direct = [
+        p for d in allowed_dirs for p in d.iterdir() if _is_generated_image(p, d)
+    ]
     if direct:
         return max(direct, key=lambda p: p.stat().st_mtime_ns).resolve()
-    nested = [p for p in brain_dir.rglob("*") if _is_generated_image(p, resolved_brain)]
+    nested = [
+        p for d in allowed_dirs for p in d.rglob("*") if _is_generated_image(p, d)
+    ]
     if nested:
         return max(nested, key=lambda p: p.stat().st_mtime_ns).resolve()
     return None
@@ -560,13 +583,13 @@ class AgyBackend:
             reply = ""
             try:
                 reply, _ = self._prompt_turn(session_id, prompt_blocks, allow_empty=True)
-                brain_dir = (self._gemini_home / self.app_data_dir / "brain" / session_id).resolve()
-                found = _find_brain_image(brain_dir, reply)
+                brain_root = (self._gemini_home / self.app_data_dir / "brain").resolve()
+                found = _find_brain_image(brain_root, session_id, reply)
                 if found is None:
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline:
                         time.sleep(0.2)
-                        found = _find_brain_image(brain_dir, reply)
+                        found = _find_brain_image(brain_root, session_id, reply)
                         if found is not None:
                             break
                 if found is None:
