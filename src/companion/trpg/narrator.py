@@ -138,12 +138,14 @@ class Narrator:
         messages = self.context(ctx, campaign, action, outcome)
         if messages is None:
             return "（公开材料超出本轮预算，程序状态已保存；请缩小行动范围。）"
+        sub_cfg = self.config.models.subscription
         request = dump(
             {
                 "policy": messages[0].content,
                 "view": messages[1].content,
                 "actor": ctx.person_id,
-                "model": self.config.models.subscription.model,
+                "provider": sub_cfg.provider,
+                "model": sub_cfg.agy_model if sub_cfg.provider == "agy" else sub_cfg.model,
                 "version": campaign["version"],
             }
         )
@@ -205,6 +207,14 @@ class Narrator:
                 for field in ("inputTokens", "outputTokens", "cachedInputTokens"):
                     if isinstance(last.get(field), int):
                         usage[field] = last[field]
+            elif method == "usage/updated":
+                for src, dst in (
+                    ("inputTokens", "inputTokens"),
+                    ("outputTokens", "outputTokens"),
+                    ("cachedReadTokens", "cachedInputTokens"),
+                ):
+                    if isinstance(params.get(src), int):
+                        usage[dst] = params[src]
 
         try:
             epoch = (count - 1) // (

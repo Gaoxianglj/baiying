@@ -101,6 +101,9 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=20, help="最多几轮（默认 20）")
     parser.add_argument("--backend", choices=["auto", "subscription", "fallback"], default="auto")
     parser.add_argument(
+        "--provider", choices=["codex", "agy"], default=None, help="临时覆盖订阅底座"
+    )
+    parser.add_argument(
         "--thinking",
         choices=["off", "on", "both"],
         default="off",
@@ -114,6 +117,8 @@ def main() -> int:
     turns: list[Turn] = []
     for thinking in variants:
         cfg = config.model_copy(deep=True)
+        if args.provider is not None:
+            cfg.models.subscription.provider = args.provider
         if args.backend == "fallback" or args.thinking != "off":
             mode = "enabled" if thinking else "disabled"
             cfg.models.fallback.extra_body = {"thinking": {"type": mode}}

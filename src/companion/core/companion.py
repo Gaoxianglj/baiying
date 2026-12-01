@@ -1214,10 +1214,10 @@ class Companion:
         return reply, paths
 
     def _life_backend_factory(self) -> Callable[[], LifeBackend] | None:
-        """做自主活动用的 Codex 进程（能联网搜索、能画图）；没有订阅就没有自主活动。"""
-        if self.gateway.subscription is None:
-            return None
+        """做自主活动用的 Codex 进程（能联网搜索、能画图）；阶段 1 仅 Codex 订阅启用自主活动。"""
         sub = self.config.models.subscription
+        if self.gateway.subscription is None or sub.provider != "codex":
+            return None
         timeout = self.config.life.activities.timeout_seconds
         workdir = self.config.data_dir / "codex-life"
         instructions = LIFE_INSTRUCTIONS.format(name=self.name)

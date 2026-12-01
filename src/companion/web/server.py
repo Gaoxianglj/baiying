@@ -239,7 +239,7 @@ class ConsoleApp:
         windows: list[dict[str, Any]] = []
         sub = c.gateway.subscription
         now = datetime.now(UTC)
-        if sub is not None and (
+        if sub is not None and getattr(sub, "supports_rate_limits", True) and (
             refresh or self._limits_at is None or (now - self._limits_at).seconds > 60
         ):
             try:
@@ -269,6 +269,7 @@ class ConsoleApp:
         bot = config.qq.bot_account or ""
         return {
             "persona": config.persona.name,
+            "subscription_provider": config.models.subscription.provider,
             "backends": [
                 {"name": s.name, "available": s.available, "detail": s.detail}
                 for s in c.gateway.status()

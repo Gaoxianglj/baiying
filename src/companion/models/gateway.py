@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from companion.models.codex_app_server import CodexAppServerBackend
+from companion.models.codex_app_server import RateLimits
 from companion.models.openai_compat import (
     ChatMessage,
     ChatResult,
@@ -23,6 +23,7 @@ from companion.models.openai_compat import (
     OpenAICompatClient,
 )
 from companion.models.runtime import Observer, RunControl, ToolSet
+from companion.models.sessions import ChatSessions
 from companion.models.usage import UsageLedger, estimate_cost
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,31 @@ class ChatBackend(Protocol):
     name: str
 
     def chat(self, messages: list[ChatMessage], **kwargs: Any) -> ChatResult: ...
+
+
+class SubscriptionBackend(Protocol):
+    """订阅主通道后端协议（Codex app-server / AGY ACP 共用）。"""
+
+    name: str
+    sessions: ChatSessions | None
+    last_rate_limits: RateLimits | None
+    native_tools_supported: bool
+    supports_runtime_hooks: bool
+    supports_rate_limits: bool
+
+    def chat(self, messages: list[ChatMessage], **kwargs: Any) -> ChatResult: ...
+
+    def close(self) -> None: ...
+
+    def note_response(self, result: ChatResult, event_id: str) -> None: ...
+
+    def rotate_sessions(self, reason: str) -> int: ...
+
+    def interrupt_current(self) -> None: ...
+
+    def compact_session(self, session_key: str, observer: Observer | None = None) -> bool: ...
+
+    def read_rate_limits(self) -> RateLimits | None: ...
 
 
 @dataclass
@@ -58,7 +84,7 @@ class ModelGateway:
     def __init__(
         self,
         *,
-        subscription: CodexAppServerBackend | None = None,
+        subscription: SubscriptionBackend | None = None,
         subscription_error: str | None = None,
         switch_at_used_percent: float = 99.0,
         fallback: PricedBackend | None = None,
@@ -118,7 +144,7 @@ class ModelGateway:
                     result = self.subscription.chat(
                         messages, json_schema=json_schema, max_tokens=max_tokens,
                         **({"tools": tools, "observer": observer, "control": control}
-                           if isinstance(self.subscription, CodexAppServerBackend) else {}),
+                           if getattr(self.subscription, "supports_runtime_hooks", False) else {}),
                         **({"session_key": session_key, "session_messages": session_messages,
                             "session_bootstrap": session_bootstrap}
                            if session_key and getattr(self.subscription, "sessions", None)
@@ -232,6 +258,8 @@ class ModelGateway:
         with self._lock:
             if self._paused_until and now < self._paused_until:
                 return False
+            if not getattr(self.subscription, "supports_rate_limits", True):
+                return True
             if self._limits_checked_at is None or now - self._limits_checked_at > RATE_LIMIT_CACHE:
                 self._limits_checked_at = now
                 need_check = True
@@ -242,7 +270,7 @@ class ModelGateway:
         except ModelError as e:
             log.warning("读取订阅额度失败：%s", e)
             return True  # 读不到额度也先试着用，失败会触发暂停
-        if limits.max_used_percent() >= self.switch_at:
+        if limits is not None and limits.max_used_percent() >= self.switch_at:
             reset = limits.reset_time(self.switch_at)
             paused_until = reset if reset and reset > now else now + DEFAULT_COOLDOWN
             with self._lock:

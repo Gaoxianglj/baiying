@@ -299,6 +299,7 @@ class GroupAgent(Skill):
         return (
             self.cfg.enabled
             and self.sub.enabled
+            and self.sub.provider == "codex"  # 群聊沙箱硬性禁止使用 AGY 订阅（AD-03）
             and self.access.cfg.folder_enabled
             and _WINDOWS  # 沙箱只在 Windows 上实测过
         )

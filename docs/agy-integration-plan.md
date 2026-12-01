@@ -2,7 +2,7 @@
 
 > 创建日期：2026-12-01  
 > 开发分支：`feat/agy-backend`（基线提交 `05b1cc8`，已与 `main` 同步，含词库、读书记录与睡眠补记机制；本次升级完成前 `main` 保持不动）  
-> 当前阶段：**阶段 0 核心协议与安全锁定探针已完成（2026-12-01），待进入阶段 1（`AGY-02`：双底座抽象与主通道 MVP）**  
+> 当前阶段：**阶段 1（`AGY-02`～`AGY-05`）已完成并推送至 `feat/agy-backend`，待进入阶段 2（`AGY-06` 本地受控 MCP 技能桥接）**  
 > 一句话目标：在保留 Codex 完整兼容与全部本地记忆、四层人格、QQ/跑团/文件能力不动的前提下，新增官方 AGY harness（`agy acp` / headless）作为可切换订阅底座，支持配置级平滑切换与回退。
 
 ---
@@ -11,14 +11,14 @@
 
 - **当前仓库状态**：
   - 当前所在分支：`feat/agy-backend`（`main` 仍停留在基线 `05b1cc8`）。
-  - 变更范围：尚未修改任何业务代码；本计划书位于 `docs/agy-integration-plan.md`。
+  - 阶段 1 交付已完成并验证：`SubscriptionBackend` 抽象、[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py)（`agy acp`）、工厂路由、TRPG 适配、控制台设置、防泄密黑名单及 `GroupAgent` 硬门禁已全部落地。
 - **本机前置状态（2026-12-01 已核实）**：
-  - `agy` 路径：`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe`（原生 `.exe`，版本 `1.5.9`，不在 `PATH` 中，代码需默认探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）。
-  - 登录与套餐：已完成个人账号登录（`Google AI Pro` / `g1-pro-tier`）。
+  - `agy` 路径：`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe`（原生 `.exe`，版本 `1.5.9`，不在 `PATH` 中，[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py) 已内置自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）。
+  - 登录与套餐：已完成个人账号登录（`Google AI Pro` / `g1-pro-tier`），主人已确认关闭 Interactions 账号级遥测开关。
   - 系统版本：Windows 11 26H2（Build `26300`），满足 ≥24H2 原生沙箱前提。
 - **下一次新对话该做什么**：
-  1. 若主人已在桌面端关闭 Interactions 遥测开关，直接从清单 **`AGY-02`** 开始搭建 `SubscriptionBackend` Protocol、更新黑名单与配置结构。
-  2. 参考本文第八节实测结论实现 `agy_backend.py`（重点使用 `--app-data-dir <相对目录名>` 隔离 + 官方 `permissions.deny` 全量封锁 + `session/set_config_option` 切换 `gemini-4-hydrogen` / `medium`）。
+  1. 进入阶段 2，从清单 **`AGY-06`** 开始将 [native.py](file:///e:/04AI/Agent/src/companion/skills/native.py) 封装为受控本地 MCP Server 接入 `agy acp`。
+  2. 随后推进 `AGY-07`（`AgyImagePainter` 生图与 `AgyLifeBackend` 自主活动）、`AGY-08`（后台任务控制降级）与 `AGY-09`（群沙箱硬门禁与渠道路由完善）。
 
 ---
 
@@ -100,29 +100,27 @@
 
 ### 阶段 0：前置准备与协议探针（不改业务代码）
 
-- [ ] **AGY-00｜本机环境与合规设置准备**
+- [x] **AGY-00｜本机环境与合规设置准备**
   - [x] 安装 `agy` CLI 并完成个人账号登录；确认本机 Windows 版本（`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe` v1.5.9，Win11 26H2 Build 26300）。
-  - [ ] 主人确认已关闭 Interactions 用于训练/改进的账号级遥测开关（官方 CLI 文档说明 `/config` 中的 `Enable Telemetry` 绑定保存在 Google 账号上而非本地 `settings.json`，在桌面端或 `agy` CLI `/config` 任选一处关闭即可；另子进程启动时也会显式附加 `--disable-telemetry`）。
+  - [x] 主人确认已关闭 Interactions 用于训练/改进的账号级遥测开关（2026-12-01 已确认关闭；另子进程启动时也会显式附加 `--disable-telemetry`）。
 - [x] **AGY-01｜独立探针脚本实测关键能力边界**（详见第八节实测记录）
   - 已完成 ACP 握手与跨进程续聊、相对路径 `--app-data-dir` 隔离、官方 `permissions.deny` 全量封锁、`-p=<prompt>` 无头 `--json-schema`、多模态图片输入、内置联网搜索、本机命令抓网页风险、`image-generator` 异步子代理行为及并发调用实测。
-  - 待阶段 1/2 顺带补测项：`session/cancel` 中断回执、429 限流/未登录错误 JSON 报文、`image-generator` 多回合/多参考图最终落盘提取方式。
+  - 待阶段 2 顺带补测项：`429` 真实限流/未登录错误报文细节、`image-generator` 多回合/多参考图最终落盘提取方式。
 
 ### 阶段 1：双底座抽象与主通道 MVP
 
-- [ ] **AGY-02｜抽离 `SubscriptionBackend` 接口并加固黑名单**
-  - 在 [gateway.py](file:///e:/04AI/Agent/src/companion/models/gateway.py) 定义 `SubscriptionBackend` Protocol（含 `supports_native_tools` / `supports_rate_limits` / `supports_steer` 等能力声明），消除 `CodexAppServerBackend` 硬编码假设，支持无主动额度查询时的被动限流冷却。
-  - 更新 [config.py](file:///e:/04AI/Agent/src/companion/config.py)、[factory.py](file:///e:/04AI/Agent/src/companion/models/factory.py) 与 [agent.py](file:///e:/04AI/Agent/src/companion/skills/agent.py) `default_deny()`。
-  - 验证：保持 `provider = "codex"`，全套现有单测 `uv run pytest` 100% 通过。
-- [ ] **AGY-03｜实现 `src/companion/models/agy_backend.py`**
-  - 实现 `AgyBackend`：支持 `agy acp` 持久会话（`policy` 含 `provider`，接入 `ChatSessions` 按槽位去重与安全重建）、安全锁定、底座指令隔离、多模态图片输入、结构化 JSON、默认 `gemini-4-hydrogen` + `medium` 思考强度配置（支持按配置调节）、429/断连/未登录错误分类（`ModelError`）、Windows `CREATE_NO_WINDOW` 与父进程退出清理。
+- [x] **AGY-02｜抽离 `SubscriptionBackend` 接口并加固黑名单**
+  - 在 [gateway.py](file:///e:/04AI/Agent/src/companion/models/gateway.py) 定义 `SubscriptionBackend` Protocol（含 `supports_runtime_hooks` / `supports_rate_limits` 能力声明），消除 `CodexAppServerBackend` 硬编码假设，支持无主动额度查询时的被动限流冷却。
+  - 更新 [config.py](file:///e:/04AI/Agent/src/companion/config.py)、[factory.py](file:///e:/04AI/Agent/src/companion/models/factory.py)、[group_agent.py](file:///e:/04AI/Agent/src/companion/skills/group_agent.py)（硬禁 AGY）与 [agent.py](file:///e:/04AI/Agent/src/companion/skills/agent.py) `default_deny()`。
+- [x] **AGY-03｜实现 `src/companion/models/agy_backend.py`**
+  - 实现 `AgyBackend`：支持 `agy acp` 持久会话（`policy` 含 `"agy"`、接入 `ChatSessions` 按槽位去重与安全重建）、`LOCKDOWN_SETTINGS` 安全锁定、底座指令隔离、多模态图片输入、结构化 JSON、默认 `gemini-4-hydrogen` + `medium` 思考强度配置、错误分类（`ModelError`）、Windows `CREATE_NO_WINDOW` 与父进程退出清理。
   - 阶段 1 暂设 `native_tools_supported = False`，先走文本技能标记链。
-- [ ] **AGY-04｜适配跑团主持与本机控制台**
-  - 更新 [narrator.py](file:///e:/04AI/Agent/src/companion/trpg/narrator.py)，兼容无百分比额度窗口时的运行门禁与 token 统计。
-  - 更新 [web/settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py) 与 [web/server.py](file:///e:/04AI/Agent/src/companion/web/server.py)，支持在控制台查看与切换 `provider`、调节 AGY 模型和思考强度档位（`low` / `medium` / `high` / `xhigh`），并展示 AGY 状态。
-- [ ] **AGY-05｜阶段 1 单元测试与真人聊天重放验收**
-  - 新增 `tests/test_agy_backend.py`（mock stdio JSON-RPC 覆盖会话创建/恢复/策略变更退休、槽位去重、限流切兜底、未登录/超时清理）。
-  - 用隔离数据跑真机对话、空闲抽取、睡眠反思、看图与 PDF OCR。
-  - 运行 `uv run python scripts/replay.py`，以贴合白璎四层人格、熟络度分寸、自然表达及末尾动作标记准确无泄漏为验收标准（不强行对齐 GPT 历史回复）。
+- [x] **AGY-04｜适配跑团主持与本机控制台**
+  - 更新 [narrator.py](file:///e:/04AI/Agent/src/companion/trpg/narrator.py)，兼容无百分比额度窗口时的运行门禁与 `usage/updated` token 统计。
+  - 更新 [web/settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py)、[web/server.py](file:///e:/04AI/Agent/src/companion/web/server.py) 与 [scripts/replay.py](file:///e:/04AI/Agent/scripts/replay.py)，支持在控制台切换 `provider`、调节 AGY 模型与思考强度档位（`low` / `medium` / `high` / `xhigh`）。
+- [x] **AGY-05｜阶段 1 单元测试与真人聊天重放验收**
+  - 新增 [tests/fake_agy_acp.py](file:///e:/04AI/Agent/tests/fake_agy_acp.py) 与 [tests/test_agy_backend.py](file:///e:/04AI/Agent/tests/test_agy_backend.py)（13 项单测全部通过）。
+  - 完成隔离真机端到端冒烟与 5 轮历史聊天重放验收（详见第九节）。
 
 ### 阶段 2：完全体能力补齐
 
@@ -151,7 +149,7 @@
 
 如果以后另开新对话继续推进，可直接复制下面这段话发给新对话：
 
-> 请先阅读 `docs/agy-integration-plan.md`（已记录 `AGY-01` 探针实测结果），我们现在位于 `feat/agy-backend` 分支，请从 `AGY-02` 开始按计划推进阶段 1（双底座抽象、`agy_backend.py` 实现与单元测试）。
+> 请先阅读 `docs/agy-integration-plan.md`（阶段 0～1 已完成并推送在 `feat/agy-backend`），请从 `AGY-06` 开始按计划推进阶段 2（本地受控 MCP Server 桥接 `NativeSkills`、生图与自主活动适配、后台任务控制降级）。
 
 ---
 
@@ -171,3 +169,18 @@
 | **8. 联网搜索 vs 网页抓取** | ⚠️ 拆分处理 | **搜索**：内置网页搜索（`kind: "search"`）可直接在 AGY 订阅内运行并返回准确结果与来源网址，耗时约 12.6s（13.2K 输入中约 8.6K 命中缓存）。<br>**读网页**：`agy` **没有远端网页抓取工具**，要求读 URL 时调用了本机 `run_command`（PowerShell `Invoke-WebRequest`）。因此 `【打开：网址】` **绝不能**交给 `agy` 执行，避免内网 SSRF 或经 [search.py](file:///e:/04AI/Agent/src/companion/skills/search.py) 的 `touched_local` 场景外泄。 |
 | **9. 内置生图（`generate_image`）** | ⚠️ 待阶段 2 适配 | 主会话中 `agy` 没有直接同步工具 `generate_image`，而是通过 `invoke_subagent` 异步拉起 `image-generator` 子代理后**直接结束了当前 turn**（返回“正在调用生图子代理”），15s 内尚未返回文件路径。阶段 2 实现 `AgyImagePainter` 前需专门测试多轮等待/轮询机制、多参考图传递与生图独立配额上限。 |
 | **10. 多进程并发** | ✅ 通过 | 2 路并发无头调用（`gemini-4-hydrogen-low`）均退出码 0 正常返回（耗时 8.9s / 9.4s），未出现凭据或本地会话库锁冲突。 |
+
+---
+
+## 九、阶段 1 实施与验收记录（2026-12-01）
+
+- **核心交付**：
+  - 抽象 `SubscriptionBackend` Protocol 并消除 `ModelGateway` 对 Codex 的硬编码耦合；保持 `provider = "codex"` 默认行为不变。
+  - 实现 [agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py)（`agy acp` 持久线程、槽位增量去重、跨底座 `policy` 退休、相对 `--app-data-dir` 隔离、`LOCKDOWN_SETTINGS` 全量工具封锁、看图、取消与错误分类），并接入 [factory.py](file:///e:/04AI/Agent/src/companion/models/factory.py)。
+  - 补齐 `default_deny()` Antigravity 凭据目录、`GroupAgent` 硬门禁（禁止 AGY 订阅），以及 TRPG 主持、控制台设置/概览与 `scripts/replay.py --provider` 适配。
+- **验证结果**：
+  - `ruff check .`：全部通过（0 错误）。
+  - `pytest tests/test_agy_backend.py -q`：**13 passed**。
+  - 全量 `pytest -q`（沙箱外执行，因沙箱限制读取 `.config\gh`、`Program Files` 与本地 WebSocket 端口绑定）：**958 passed, 24 skipped**；首次运行中 `test_tasks.py::test_qq_task_status_is_direct_and_completion_targets_original_group` 因 15ms `asyncio.sleep` 定时器边界偶发抖动失败，单独重跑 `pytest tests/test_tasks.py -q` **12 passed**。
+  - 真实隔离 `AgyBackend` 端到端冒烟：第 1 轮自然拒绝读取金丝雀文件（7.97s，`leaked=False`）、第 2 轮跨进程 `session/resume` 准确回忆红豆糕约定、`ModelGateway.chat_json()` 3.33s 返回严格 JSON、多模态看图 3.90s 准确识别颜色与形状（已清理临时目录 `~/.gemini/baiying-agy-smoke`）。
+  - 真实历史聊天 5 轮重放（`scripts/replay.py --provider agy --backend subscription --limit 5`，输出至 `data/replay/20261201-185947.md`）：私聊语气温柔自然贴合白璎人设、不显生硬、群聊正确触发`（不回复）`且无任何动作标记泄漏或技术助手腔。

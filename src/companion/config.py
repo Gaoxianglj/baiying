@@ -58,13 +58,18 @@ class PersonaConfig(_Section):
 
 
 class SubscriptionConfig(_Section):
-    """GPT 订阅，经 Codex app-server 调用。"""
+    """订阅主通道：支持 Codex app-server（GPT 订阅）或官方 AGY ACP（Antigravity 订阅）。"""
 
     enabled: bool = True
+    provider: Literal["codex", "agy"] = "codex"
     codex_command: str = "codex"
     codex_home: Path | None = None  # 独立保存 Codex 登录与会话，不混入桌面端
     model: str | None = None  # None 表示用 Codex 的默认模型；可选值见 app-server 的 model/list
     effort: str = "low"  # 聊天要快，推理强度调低
+    agy_command: str = "agy"  # Windows 下自动探测 %LOCALAPPDATA%\agy\bin\agy.exe
+    agy_app_data_dir: str = "baiying-agy"  # 相对 ~/.gemini 的隔离目录名，不能为绝对路径
+    agy_model: str = "gemini-4-hydrogen"
+    agy_effort: Literal["low", "medium", "high", "xhigh"] = "medium"
     switch_at_used_percent: float = 99.0  # 任一额度窗口用到这个百分比就切到兜底 API
     timeout_seconds: float = 120.0
     persistent_chats: bool = True  # 普通聊天按频道保留线程；辅助模型调用保持隔离
@@ -76,6 +81,19 @@ class SubscriptionConfig(_Section):
         if value is not None and not value.is_absolute():
             raise ValueError("codex_home 必须为绝对路径")
         return value
+
+    @field_validator("agy_app_data_dir")
+    @classmethod
+    def relative_agy_app_data_dir(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean or clean in {".", ".."}:
+            raise ValueError("agy_app_data_dir 不能为空或当前/上级目录")
+        p = Path(clean)
+        if p.is_absolute() or ":" in clean or clean.startswith(("/", "\\")) or ".." in p.parts:
+            raise ValueError(
+                "agy_app_data_dir 必须是相对于 ~/.gemini 的安全子目录名，不能是绝对路径"
+            )
+        return clean
 
 
 class FallbackConfig(_Section):

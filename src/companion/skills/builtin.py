@@ -42,7 +42,7 @@ def build_skills(
 ) -> list[Skill]:
     sub = config.models.subscription
     painter = None
-    if gateway.subscription is not None:
+    if gateway.subscription is not None and sub.provider == "codex":
 
         def painter() -> ImagePainter:  # 第一次画图时才启动单独的 Codex 进程
             return CodexAppServerBackend.from_codex(
