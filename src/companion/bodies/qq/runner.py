@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from companion.bodies.qq.bot import QQBot
@@ -17,6 +19,40 @@ from companion.runtime import AlreadyRunning, InstanceLock, run_dir, setup_loggi
 log = logging.getLogger(__name__)
 
 EXIT_ALREADY_RUNNING = 3
+
+
+def make_daily_runner(
+    sleeper: Sleeper,
+    *,
+    clock: Callable[[], datetime] | None = None,
+    retry_delay: timedelta = timedelta(minutes=30),
+) -> Callable[[], bool]:
+    """生成维护循环的每日回调：优先执行当天睡眠，已睡过但有漏记时补跑反思/日记。"""
+    now_fn = clock or (lambda: datetime.now(UTC))
+    retry_after: datetime | None = None
+
+    def daily() -> bool:
+        nonlocal retry_after
+        now = now_fn()
+        if sleeper.due(now):
+            if retry_after is not None and now < retry_after:
+                return False
+            report = sleeper.run(now)
+            log.info("睡眠完成：%s", report)
+        elif sleeper.catch_up_due(now):
+            if retry_after is not None and now < retry_after:
+                return False
+            report = sleeper.catch_up(now)
+            log.info("补跑反思与日记完成：%s", report)
+        else:
+            retry_after = None
+            return True
+
+        done = not sleeper.due(now) and not sleeper.catch_up_due(now)
+        retry_after = None if done else now_fn() + retry_delay
+        return done
+
+    return daily
 
 
 def run_qq(config: Config, log_file: Path | None = None) -> int:
@@ -40,13 +76,7 @@ def run_qq(config: Config, log_file: Path | None = None) -> int:
     try:
         with Companion(config) as companion:
             sleeper = Sleeper(companion)
-
-            def daily() -> bool:
-                if not sleeper.due():  # 今天已经睡过（比如重启过服务）
-                    return True
-                report = sleeper.run()
-                log.info("睡眠完成：%s", report)
-                return not sleeper.due()
+            daily = make_daily_runner(sleeper)
 
             companion.tasks.interrupt_active()
             companion.trpg.recover_delivery()

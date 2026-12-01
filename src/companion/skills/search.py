@@ -44,7 +44,7 @@ class WebSearch(Skill):
     name = "search"
     label = "联网搜索"
     markers = {
-        "搜索": "【搜索：关键词】在网上查最新的信息（新闻、天气、歌词、资料等），关键词要简短",
+        "搜索": "【搜索：关键词】在网上查最新的信息（新闻、天气、歌词、资料、不懂的网络梗或黑话等），关键词要简短",
         "打开": "【打开：网址】读一个网页的内容（比如对方发来的链接，或搜索结果里的网址）",
     }
 
@@ -91,6 +91,32 @@ class WebSearch(Skill):
         if marker == "打开":
             return self._fetch(arg)
         return self._search(arg)
+
+    def lookup(self, query: str, *, count: int | None = None) -> tuple[str, list[str]]:
+        """供内部后台（如黑话词典自动查梗）复用 DeepSeek Search API，返回（摘要文本，链接列表）。"""
+        if not self.enabled():
+            raise SkillError("联网搜索未启用或缺少 DeepSeek API key")
+        self._check_budget()
+        query = query.strip()[:128]
+        if not query:
+            raise SkillError("关键词是空的")
+        limit = count or self.cfg.count
+        data = self._post("search", {"query": query, "count": limit})
+        results = data.get("results") or []
+        if not results:
+            return "", []
+        self._charge("search", purpose="lexicon_search")
+        lines = [f"搜索“{query}”的结果："]
+        urls: list[str] = []
+        for i, r in enumerate(results[:limit], 1):
+            meta = "，".join(x for x in (r.get("site_name"), (r.get("date") or "")[:10]) if x)
+            head = f"{i}. {r.get('title') or '（无标题）'}" + (f"（{meta}）" if meta else "")
+            body = " ".join(_unescape(r.get("summary") or r.get("snippet") or "").split())[:500]
+            url = str(r.get("url") or "").strip()
+            if url:
+                urls.append(url)
+            lines.append(f"{head}\n   {url}\n   {body}")
+        return "\n".join(lines), urls[:3]
 
     def _search(self, query: str) -> SkillResult:
         query = query.strip()[:128]
@@ -158,7 +184,7 @@ class WebSearch(Skill):
         if self.ledger.month_cost("fallback") >= self.api.monthly_budget_usd:
             raise SkillError("这个月的 DeepSeek 预算用完了，暂时不能联网")
 
-    def _charge(self, tool: str) -> None:
+    def _charge(self, tool: str, *, purpose: str = "skill") -> None:
         if self.ledger is not None:
             self.ledger.record(
                 backend="fallback",
@@ -166,7 +192,7 @@ class WebSearch(Skill):
                 input_tokens=0,
                 output_tokens=0,
                 cost_usd=self.cfg.price_per_call_usd,
-                purpose="skill",
+                purpose=purpose,
             )
 
     def close(self) -> None:

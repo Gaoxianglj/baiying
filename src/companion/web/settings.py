@@ -363,6 +363,19 @@ FIELDS: list[SettingField] = [
                  "整理、遗忘、反思、写日记", min=0, max=23, step=1, unit="点"),
     SettingField("sleep.identity_every_days", "自我认知多久反思一次", "number", "睡眠",
                  min=1, max=60, step=1, unit="天"),
+    # 黑话与梗
+    SettingField("lexicon.enabled", "启用黑话与梗词典", "bool", "黑话与梗",
+                 "独立词典按需注入：以听懂为主、气氛合适才轻巧接半句，不污染常驻表达风格"),
+    SettingField("lexicon.max_injected", "每轮最多注入几条词典", "number", "黑话与梗",
+                 min=1, max=15, step=1, unit="条"),
+    SettingField("lexicon.min_seen_to_learn", "后台观察几次再学", "number", "黑话与梗",
+                 "群聊潜水发现的陌生黑话至少出现这么多次才自动联网查或归纳（有人直接解释时立刻学）",
+                 min=1, max=10, step=1, unit="次"),
+    SettingField("lexicon.daily_search_limit", "每天最多自动查几个梗", "number", "黑话与梗",
+                 "通过 DeepSeek Search API 后台查全网梗的每日次数上限，计入 DeepSeek 月预算",
+                 min=0, max=200, step=1, unit="次"),
+    SettingField("lexicon.extract_on_idle", "空闲整理时自动学群聊黑话", "bool", "黑话与梗",
+                 "会话空闲整理时顺带发现群里的新黑话并查明"),
 ]  # fmt: skip
 
 _BY_PATH = {f.path: f for f in FIELDS}

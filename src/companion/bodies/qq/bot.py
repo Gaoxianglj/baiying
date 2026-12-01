@@ -22,7 +22,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -42,6 +42,7 @@ from companion.bodies.qq.onebot import OneBotClient, OneBotError
 from companion.config import QQConfig
 from companion.core.actions import Actions, emoji_id
 from companion.core.companion import Companion, PromiseOutcome, Reply
+from companion.life import day_key
 from companion.life.activities import ActivityPrep
 from companion.life.owner import in_quiet
 from companion.media import MediaError
@@ -91,6 +92,9 @@ NOTICE_UPDATE = """我能做的事多了一些，和大家说一声：
 HELP = """可用指令：
 /记住 内容 —— 立刻记下，不会忘
 /忘掉 关键词 —— 列出相关记忆，再用 /确认忘掉 编号 删除
+/记梗 词条｜含义 —— 教我一条群内黑话或梗（末尾加 ｜全局 设为全网通用）
+/忘梗 词条 —— 屏蔽不再使用该梗
+/查梗 [关键词] —— 查看我已经听懂的黑话与梗
 /绑定 平台 账号 —— 比如 /绑定 minecraft Steve，需主人确认
 /任务 完整要求及路径 —— 在群里直接登记后台任务
 /任务状态 [编号] —— 查询真实进度，不填编号查最近任务
@@ -212,6 +216,7 @@ class QQBot:
         self._last_poke: dict[str, datetime] = {}  # 频道 → 上次理会 / 发出戳一戳的时间
         self._reminder_text: dict[int, PromiseOutcome] = {}  # 已准备好、待发出的约定/提醒结果
         self._reminder_retry: dict[int, tuple[int, datetime]] = {}  # 编号 → (失败次数, 下次重试)
+        self._last_daily: date | None = None
         skills = companion.config.skills
         self.inbox = FileInbox(skills.files, companion.config.root, skills.agent.workspace)
 
@@ -468,23 +473,36 @@ class QQBot:
             await self._send_sticker(src, reply.sticker.digest)
         return True
 
-    async def _maintenance(self, every: float = 300.0) -> None:
-        """定时整理已结束的会话；每天到点做一次“睡眠”；确保今天有安排。"""
-        last_daily: str | None = None
+    async def _wait_for_backfill(self, timeout: float = 30.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self._backfill_live_sets and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.1)
+
+    async def maintenance_tick(self) -> None:
+        """整理已结束的会话；按睡眠日做日常睡眠/补记；确保今天有安排。"""
+        try:
+            await self._call(self.c.extract_pending)
+            if self.on_daily:
+                sleep_day = day_key(self.now(), self.c.config.sleep.hour)
+                if sleep_day != self._last_daily:
+                    finished = await self._call(self.on_daily)
+                    if finished is not False:
+                        self._last_daily = sleep_day
+            await self._call(self.c.life.ensure_plan)  # 今天的安排（睡眠时没排成就补上）
+        except Exception:
+            log.exception("后台整理出错")
+
+    async def _maintenance(
+        self, every: float = 300.0, startup_delay: float = 20.0
+    ) -> None:
+        """启动后先检查是否漏睡/漏记，再定时整理会话与睡眠。"""
+        if startup_delay > 0:
+            await asyncio.sleep(startup_delay)
+            await self._wait_for_backfill(timeout=30.0)
+        await self.maintenance_tick()
         while True:
             await asyncio.sleep(every)
-            try:
-                await self._call(self.c.extract_pending)
-                local = self.now().astimezone()
-                if self.on_daily and local.hour >= self.c.config.sleep.hour:
-                    today = f"{local:%Y-%m-%d}"
-                    if today != last_daily:
-                        finished = await self._call(self.on_daily)
-                        if finished is not False:
-                            last_daily = today
-                await self._call(self.c.life.ensure_plan)  # 今天的安排（睡眠时没排成就补上）
-            except Exception:
-                log.exception("后台整理出错")
+            await self.maintenance_tick()
 
     async def _call(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         loop = asyncio.get_running_loop()
@@ -2069,6 +2087,12 @@ class QQBot:
             )
         elif cmd == "确认忘掉":
             await self._confirm_forget(src, pid, arg)
+        elif cmd == "记梗":
+            await self._lexicon_add(src, arg)
+        elif cmd == "忘梗":
+            await self._lexicon_mute(src, arg, is_owner)
+        elif cmd == "查梗":
+            await self._lexicon_list(src, arg)
         elif cmd == "绑定":
             await self._request_bind(src, pid, arg, is_owner)
         elif cmd == "确认" and is_owner:
@@ -2112,6 +2136,80 @@ class QQBot:
         elif cmd in ("帮助", "help"):
             await self._send(src, HELP)
         # 其他以 / 开头的消息不理会，避免和别的机器人抢指令
+
+    async def _lexicon_add(self, src: Source, arg: str) -> None:
+        raw = arg.replace("|", "｜").strip()
+        if "｜" in raw:
+            parts = [p.strip() for p in raw.split("｜") if p.strip()]
+        else:
+            parts = raw.split(None, 1)
+        if len(parts) < 2:
+            await self._send(src, "格式：/记梗 词条｜含义（末尾加 ｜全局 可设为全网通用）")
+            return
+        term, meaning = parts[0], parts[1]
+        extra = parts[2] if len(parts) >= 3 else ""
+        scope = (
+            "global"
+            if src.message_type == "private" or "全局" in extra
+            else src.channel
+        )
+        policy = "light_echo" if "可接" in extra else "understand_only"
+        entry = await self._call(
+            self.c.lexicon.upsert_active,
+            term=term,
+            meaning=meaning,
+            scope=scope,
+            kind="net_meme" if scope == "global" else "group_slang",
+            use_policy=policy,
+            source="manual",
+            pinned=True,
+            now=self.now(),
+        )
+        scope_label = "全网通用" if entry.scope == "global" else "本群专属"
+        await self._send(src, f"记住啦，「{entry.term}」（{scope_label}）：{entry.meaning}")
+
+    async def _lexicon_mute(self, src: Source, arg: str, is_owner: bool) -> None:
+        term = arg.strip()
+        if not term:
+            await self._send(src, "要忘掉哪个词呢？比如：/忘梗 词条")
+            return
+        scope = None if is_owner else src.channel
+        entry = await self._call(self.c.lexicon.mute, term, scope=scope)
+        if entry is None:
+            await self._send(src, f"词典里没有找到「{term}」。")
+            return
+        await self._send(src, f"好，以后不再提「{entry.term}」了。")
+
+    async def _lexicon_list(self, src: Source, arg: str) -> None:
+        keyword = arg.strip().casefold()
+        entries = await self._call(
+            self.c.lexicon.all, statuses=("active", "faded")
+        )
+        visible = [
+            e
+            for e in entries
+            if (e.scope == "global" or e.scope == src.channel)
+            and (
+                not keyword
+                or keyword in e.term.casefold()
+                or keyword in e.meaning.casefold()
+                or any(keyword in a.casefold() for a in e.aliases)
+            )
+        ]
+        if not visible:
+            empty_msg = (
+                f"目前词典里还没有和「{arg.strip()}」相关的词条。"
+                if keyword
+                else "黑话词典还是空的。"
+            )
+            await self._send(src, empty_msg)
+            return
+        lines = [
+            f"- {e.term}（{'全网' if e.scope == 'global' else '本群'}）：{e.meaning}"
+            for e in visible[:15]
+        ]
+        more = f"\n……共 {len(visible)} 条" if len(visible) > 15 else ""
+        await self._send(src, "我已经听懂的词条：\n" + "\n".join(lines) + more)
 
     async def _confirm_forget(self, src: Source, pid: str, arg: str) -> None:
         offer = self._forget_offers.get(pid)

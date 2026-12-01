@@ -453,6 +453,19 @@ class SkillsConfig(_Section):
     clipboard: ClipboardSkillConfig = ClipboardSkillConfig()
 
 
+class LexiconConfig(_Section):
+    """黑话与梗词典：独立于个人事实与常驻表达风格的按需理解层。"""
+
+    enabled: bool = True
+    max_injected: int = 5  # 每轮最多放进上下文的命中词条数
+    context_window_messages: int = 2  # 除当前消息外，额外扫描同频道最近几条消息
+    min_seen_to_learn: int = 2  # 后台潜水发现的新词至少出现几次才触发查明/转正
+    daily_search_limit: int = 20  # 每天最多自动调用多少次 DeepSeek Search 查新梗
+    retry_failed_days: int = 7  # 查不到的词隔几天才允许再联网试查
+    extract_on_idle: bool = True  # 空闲整理会话时同步发现并学习群聊黑话
+    learn_in_groups_only: bool = True  # 后台潜水只从群聊中发现黑话，不把私聊词条泄露成全局
+
+
 class TrpgConfig(_Section):
     enabled: bool = True
     auto_route: bool = True
@@ -479,6 +492,7 @@ class Config(_Section):
     skills: SkillsConfig = SkillsConfig()
     sleep: SleepConfig = SleepConfig()
     life: LifeConfig = LifeConfig()
+    lexicon: LexiconConfig = LexiconConfig()
     trpg: TrpgConfig = TrpgConfig()
 
     @property

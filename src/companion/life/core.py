@@ -31,9 +31,18 @@ from companion.life.days import (
 )
 from companion.life.mood import RULE, MoodNow, current_mood, render_mood
 from companion.life.owner import OwnerPolicy
+from companion.life.reading import (
+    READING_CYCLE_META,
+    ReadingCycle,
+    analyze_reading_state,
+    matched_authors,
+    reading_violation,
+    refresh_favorite_authors,
+    render_reading_guidance,
+)
 from companion.memory.events import EventLog
 from companion.memory.index import Episode, MemoryIndex
-from companion.memory.layout import MemoryLayout
+from companion.memory.layout import MemoryLayout, commit_memory
 from companion.models.codex_app_server import RateLimits
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ModelError
@@ -146,6 +155,40 @@ class Life:
             return plan
         if self._plan_failed_at is not None and now - self._plan_failed_at < PLAN_RETRY:
             return None
+
+        prefs_text = self._read("preferences.md")
+        saved_cycle = ReadingCycle.from_json(self.index.get_meta(READING_CYCLE_META))
+        state = analyze_reading_state(self.days, now, prefs_text, saved_cycle)
+        if state.cycle_complete:
+            try:
+                new_prefs, new_authors, new_cycle = refresh_favorite_authors(
+                    self.gateway,
+                    name=self.name,
+                    seed=self._read("seed.md"),
+                    preferences_text=prefs_text,
+                    state=state,
+                    recent_memories=self._recent_reading_memories(now),
+                )
+            except ModelError as e:
+                log.warning("更新喜欢的作家书单失败（下次再试）：%s", e)
+            else:
+                (self.layout.self_dir / "preferences.md").write_text(
+                    new_prefs, encoding="utf-8", newline="\n"
+                )
+                new_cycle.cycle_start = self.days.key(now)
+                self.index.set_meta(READING_CYCLE_META, new_cycle.to_json())
+                commit_memory(
+                    self.layout,
+                    self.name,
+                    f"更新书单：轮换新一波喜欢的作家（第 {new_cycle.round} 轮）",
+                )
+                log.info("喜欢的作家已读完一轮，已更新为：%s", "、".join(new_authors))
+                state = analyze_reading_state(self.days, now, new_prefs, new_cycle)
+
+        guidance = render_reading_guidance(state)
+        validator = (
+            (lambda r: reading_violation(r, state)) if (state.authors or state.recent) else None
+        )
         try:
             plan = generate_plan(
                 self.gateway,
@@ -154,6 +197,8 @@ class Life:
                 recent=self.recent_text(now),
                 now=now,
                 start_hour=self.start_hour,
+                reading_guidance=guidance,
+                validate_reading=validator,
             )
         except ModelError as e:
             self._plan_failed_at = now
@@ -161,8 +206,20 @@ class Life:
             return None
         self._plan_failed_at = None
         self.days.set_plan(now, plan)
+        if state.authors:
+            done_set = set(state.completed) | set(matched_authors(plan.reading, state.authors))
+            state.cycle.completed = [a for a in state.authors if a in done_set]
+            self.index.set_meta(READING_CYCLE_META, state.cycle.to_json())
         log.info("今天的安排：基调 %s；在读 %s", plan.mood, plan.reading)
         return plan
+
+    def _recent_reading_memories(self, now: datetime) -> str:
+        keywords = ("书", "读", "小说", "诗", "散文", "作者", "作家", "《")
+        lines: list[str] = []
+        for ep in self.index.episodes_started_since(now - timedelta(days=30)):
+            if ep.state != "dormant" and any(k in ep.summary for k in keywords):
+                lines.append(f"- {_clip(ep.summary, 80)}")
+        return "\n".join(lines[-8:])
 
     def recent_text(self, now: datetime) -> str:
         """最近几天的安排、心情、自己做的事和日记，给生成新安排时参考。"""

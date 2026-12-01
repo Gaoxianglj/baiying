@@ -18,6 +18,7 @@ from companion.core.actions import Actions, split_actions
 from companion.core.context import _STYLE_RULES, ContextAssembler, ContextBundle
 from companion.core.extract import Extraction, SessionExtractor, ended, split_sessions
 from companion.core.ingest import Ingest
+from companion.core.lexicon_learn import LexiconLearner, LexiconLearnReport
 from companion.core.retrieval import Embedder, HybridRetriever, sync_vectors
 from companion.life import Life, split_mood
 from companion.life.activities import (
@@ -31,6 +32,7 @@ from companion.life.core import LIFE_CHANNEL
 from companion.memory.events import Event
 from companion.memory.index import Fact, MemoryIndex, MemoryKind
 from companion.memory.layout import MemoryLayout, commit_memory, ensure_gitignore, update_manifest
+from companion.memory.lexicon import LexiconBook
 from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
 from companion.models.factory import build_embedder, build_gateway
 from companion.models.gateway import ModelGateway
@@ -42,6 +44,7 @@ from companion.skills.builtin import build_skills
 from companion.skills.files import SendFile
 from companion.skills.native import NativeSkills
 from companion.skills.reminder import Promise, PromiseBook, Reminder, ReminderBook
+from companion.skills.search import WebSearch
 from companion.skills.tasks import TaskBook, TaskControl
 from companion.skills.trpg import Trpg
 from companion.stickers import Sticker, StickerBook, is_animated, split_sticker
@@ -80,6 +83,9 @@ _PACT_CANCEL_QUERY_RE = re.compile(
     r"(?:解除|取消|停掉|不用再|别再|先停).{0,12}(?:约定|提醒|画|花册|写)"
 )
 _PACT_CANCEL_ACCEPT_RE = re.compile(r"解除|取消|停下|先停|不画了|不再提醒|那就先不")
+_UNFULFILLED_SEARCH_RE = re.compile(
+    r"(?:我|先|得|去).{0,4}(?:查一下|查查|搜一下|搜搜|查一查|搜一搜)"
+)
 
 
 @dataclass
@@ -215,6 +221,7 @@ class Companion:
             min_cosine=emb_cfg.min_cosine,
             text_weight=config.retrieval.text_weight,
         )
+        self.lexicon = LexiconBook(self.layout.lexicon_dir)
         self.context = ContextAssembler(
             persona_name=self.name,
             layout=self.layout,
@@ -225,6 +232,8 @@ class Companion:
             config=config.retrieval,
             life=self.life,
             qq=config.qq,
+            lexicon=self.lexicon,
+            lexicon_cfg=config.lexicon,
         )
         self.extractor = SessionExtractor(
             persona_name=self.name, gateway=self.gateway, index=self.index, people=self.people
@@ -255,6 +264,14 @@ class Companion:
         self.skills = Skills(skills, config.skills, config.data_dir / "skills.jsonl", self.tasks)
         # 放在最前面：已有的主人助手或群沙箱仍优先处理它们允许场合的【任务】。
         self.skills.all.insert(0, TaskControl(self.tasks, self._background_work, self._resume_task))
+        self.lexicon_learner = LexiconLearner(
+            persona_name=self.name,
+            gateway=self.gateway,
+            book=self.lexicon,
+            people=self.people,
+            config=config.lexicon,
+            search_fn=self._lexicon_search,
+        )
         self.trpg = TrpgController(config)
         self.trpg.person_resolver = lambda account: self.people.ensure("qq", account)
         self.trpg.narrator.persona_provider = lambda: (
@@ -435,6 +452,8 @@ class Companion:
                 self._record_sticker(body, channel, sticker, now)
         self._record_sent_images(body, channel, images, now)
         self._record_files(body, channel, files, now)
+        if calls and self.config.lexicon.enabled:
+            self._learn_from_live_search(calls, query, channel, [incoming.id, event.id], now)
         return Reply(text, result, bundle, event, sticker, skill_calls=calls, images=images,
                      files=files, skill_ctx=skill_ctx, actions=actions)  # fmt: skip
 
@@ -470,6 +489,7 @@ class Companion:
         )
         discovery_retry = False
         promise_retry = False
+        search_retry = False
         rounds = 0
         consecutive_failures = 0
         try:
@@ -560,6 +580,27 @@ class Companion:
                             )
                             session_bootstrap.append(nudge)
                             continue
+                    if (
+                        ctx
+                        and not search_retry
+                        and self.skills.can_use("搜索", ctx)
+                        and not any(c.skill == "search" for c in calls)
+                        and _UNFULFILLED_SEARCH_RE.search(result.text)
+                    ):
+                        search_retry = True
+                        nudge = ChatMessage(
+                            "skill",
+                            "你刚才说要去查一下，但还没有调用搜索工具。请立刻静默调用"
+                            "【搜索：关键词】（标记前不要写过渡语），拿到真实结果后再自然回复。",
+                        )
+                        messages.append(nudge)
+                        session_messages = (
+                            [nudge, *turn_tail]
+                            if result.raw.get("session_key") == session_key and session_key
+                            else [*session_prefix_and_history, nudge, *turn_tail]
+                        )
+                        session_bootstrap.append(nudge)
+                        continue
                     return result, calls
                 before, skill, marker, arg = found
                 assert ctx is not None
@@ -1322,6 +1363,7 @@ class Companion:
                 to_delete.add((kind, mid))
                 event_ids |= set(self.index.delete(kind, mid))
         removed = self.log.redact(event_ids)
+        self.lexicon.redact_events(event_ids)
         # 旧上下文/压缩摘要可能仍带被遗忘内容，不再复用这些线程。
         self.gateway.rotate_chat_sessions("forget")
         self._drop_orphan_images(removed)
@@ -1421,6 +1463,7 @@ class Companion:
             by_channel.setdefault(e.channel, []).append(e)
 
         results: list[Extraction] = []
+        lexicon_observed = False
         for ch, events in by_channel.items():
             events.sort(key=lambda e: e.ts)  # 看图会让写入顺序略晚于发生顺序
             pending = self._after_cursor(ch, events)
@@ -1433,6 +1476,11 @@ class Companion:
                     self._store(extraction)
                     self._set_cursor(ch, part[-1])
                     results.append(extraction)
+                    if self.config.lexicon.enabled and self.config.lexicon.extract_on_idle:
+                        if self._observe_lexicon_safe(part, now=now):
+                            lexicon_observed = True
+        if lexicon_observed:
+            self._resolve_lexicon_safe(now=now)
         if results:
             self.sync_vectors()
             commit_memory(
@@ -1441,6 +1489,85 @@ class Companion:
                 f"整理记忆：{len(results)} 段会话（{now.astimezone():%m-%d %H:%M}）",
             )
         return results
+
+    # ---- 黑话与梗词典学习 ----
+
+    def _lexicon_search(self, query: str) -> tuple[str, list[str]]:
+        search_skill = next((s for s in self.skills.all if isinstance(s, WebSearch)), None)
+        if search_skill is None or not search_skill.enabled():
+            raise SkillError("联网搜索未启用或缺少 DeepSeek API key")
+        return search_skill.lookup(query)
+
+    def _learn_from_live_search(
+        self,
+        calls: list[SkillCall],
+        user_query: str,
+        channel: str,
+        event_ids: list[str],
+        now: datetime | None,
+    ) -> None:
+        for call in calls:
+            if call.skill != "search" or call.marker != "搜索" or not call.ok:
+                continue
+            if not call.result_text:
+                continue
+            try:
+                self.lexicon_learner.learn_from_live_search(
+                    user_query=user_query,
+                    search_query=call.arg,
+                    search_result=call.result_text,
+                    channel=channel,
+                    event_ids=event_ids,
+                    now=now,
+                )
+            except ModelError as e:
+                log.warning("实时查梗沉淀词典失败：%s", e)
+
+    def _observe_lexicon_safe(self, events: list[Event], *, now: datetime) -> bool:
+        try:
+            rep = self.lexicon_learner.observe_session(events, now=now)
+            return rep.batches > 0
+        except ModelError as e:
+            log.warning("后台观察群聊黑话失败：%s", e)
+            return False
+
+    def _resolve_lexicon_safe(self, *, now: datetime) -> LexiconLearnReport | None:
+        try:
+            return self.lexicon_learner.resolve_candidates(now=now)
+        except (ModelError, SkillError) as e:
+            log.warning("后台核验黑话候选失败：%s", e)
+            return None
+
+    def backfill_lexicon(
+        self,
+        *,
+        channel: str | None = None,
+        max_searches: int = 30,
+        min_seen: int = 1,
+        now: datetime | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> LexiconLearnReport:
+        """从历史群聊事件日志中一次性总结黑话与梗，并通过 DeepSeek Search 查明全网梗。"""
+        now = now or datetime.now(UTC)
+        from companion.trpg.policy import is_fiction, registry
+
+        reg = registry(self.config.data_dir)
+        events = [e for e in self.log.iter_events() if not is_fiction(e, reg)]
+        report = self.lexicon_learner.backfill_groups(
+            events,
+            channel=channel,
+            now=now,
+            max_searches=max_searches,
+            min_seen=min_seen,
+            progress=progress,
+        )
+        if report.observed_new or report.activated:
+            commit_memory(
+                self.layout,
+                self.name,
+                f"整理黑话词典：新增 {report.observed_new} 候选，生效 {len(report.activated)} 条",
+            )
+        return report
 
     @staticmethod
     def _extraction_batches(events: list[Event]) -> list[list[Event]]:

@@ -93,6 +93,7 @@ class SkillCall:
     later: Callable[[], SkillResult] | None = None  # 放到后台做的活
     files: list[Path] = field(default_factory=list)
     task_id: str | None = None
+    result_text: str = ""  # 仅在内存中保留结果正文，供查梗沉淀等后续钩子使用
 
 
 class Skill:
@@ -278,7 +279,7 @@ class Skills:
         log.info("技能 %s（%s）%s，%.1f 秒", skill.label, arg[:60], status, seconds)
         call = SkillCall(
             skill.name, marker, arg, result.ok, seconds, list(result.images), result.later,
-            list(result.files),
+            list(result.files), result_text=result.text,
         )  # fmt: skip
         call.task_id = result.task_id
         self._record(call, ctx)

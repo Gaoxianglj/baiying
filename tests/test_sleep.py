@@ -1,15 +1,28 @@
+import asyncio
 import json
+import random
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from companion.config import load_config
+from companion.bodies.qq.bot import QQBot
+from companion.bodies.qq.runner import make_daily_runner
+from companion.config import QQConfig, load_config
 from companion.core.companion import Companion
-from companion.core.sleep import Sleeper, clamp_familiarity, familiarity_ceiling
+from companion.core.sleep import (
+    LAST_IDENTITY,
+    LAST_SLEEP,
+    WEEKLY_PROGRESS,
+    Sleeper,
+    clamp_familiarity,
+    familiarity_ceiling,
+)
 from companion.memory import Episode, Fact, MemoryLayout, init_memory
+from companion.models.openai_compat import ModelError
 from tests.fakes import FakeEmbedder, scripted_gateway
+from tests.test_qq import FakeClient
 
 T0 = datetime(2026, 10, 20, 12, tzinfo=UTC)
 
@@ -288,3 +301,208 @@ def test_reflect_person_handles_merged_pid_and_prevents_empty_wipe(tmp_path):
         assert "喜欢白桃乌龙" in c.people.get(main_pid).body
     finally:
         c.close()
+
+
+def _local(year: int, month: int, day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute).astimezone()
+
+
+def test_weekly_due_uses_sleep_days_no_late_drift(c):
+    sleeper = Sleeper(c)
+    c.index.set_meta(LAST_IDENTITY, _local(2026, 11, 15, 11, 55).isoformat())
+    assert not sleeper.weekly_due(_local(2026, 11, 15, 20, 0))
+    assert not sleeper.weekly_due(_local(2026, 11, 21, 12, 0))
+    # 即使上次是中午 11:55 补跑的，7 个睡眠日后的凌晨 04:05 也应到期，不拖到第 8 天
+    assert sleeper.weekly_due(_local(2026, 11, 22, 4, 5))
+
+
+def test_multi_day_missed_journals_caught_up_separately(c):
+    # 离线跨越 3 天：前第 3 天和昨天有经历，前第 2 天空白，今天早上已有经历
+    day_minus_3 = _local(2026, 11, 17, 15, 0)
+    day_minus_1 = _local(2026, 11, 19, 20, 0)
+    today_morning = _local(2026, 11, 20, 9, 0)
+    now = _local(2026, 11, 20, 11, 30)
+
+    add_episode(c, "三天前和小明去采松果", day_minus_3)
+    add_episode(c, "昨天夜里一起看星星", day_minus_1)
+    add_episode(c, "今天早上刚起床闲聊", today_morning)
+
+    calls: list[str] = []
+    orig_journal = Sleeper._journal
+
+    def spy_journal(self, episodes, notes, key, dt):
+        calls.append(f"{key}:{','.join(e.summary for e in episodes)}")
+        return orig_journal(self, episodes, notes, key, dt)
+
+    sleeper = Sleeper(c)
+    sleeper._journal = spy_journal.__get__(sleeper, Sleeper)  # type: ignore[method-assign]
+    report = sleeper.run(now=now)
+
+    assert len(report.journals) == 2
+    assert (c.layout.journal_dir / "2026-11-17.md").exists()
+    assert not (c.layout.journal_dir / "2026-11-18.md").exists()
+    assert (c.layout.journal_dir / "2026-11-19.md").exists()
+    assert not (c.layout.journal_dir / "2026-11-20.md").exists()
+    assert calls == [
+        "2026-11-17:三天前和小明去采松果",
+        "2026-11-19:昨天夜里一起看星星",
+    ]
+    assert report.journal == str(c.layout.journal_dir / "2026-11-19.md")
+
+
+def test_catch_up_retries_partial_weekly_failure_without_duplicating_done_steps(c, monkeypatch):
+    add_episode(c, "和小明聊诗", T0 - timedelta(hours=3))
+    add_fact(c, "白璎喜欢海子的诗", T0 - timedelta(hours=2), subject="self")
+
+    sleeper = Sleeper(c)
+    seen_calls: list[str] = []
+
+    def ok_self(since):
+        seen_calls.append("self")
+        return True
+
+    def ok_prefs(since):
+        seen_calls.append("prefs")
+        return True
+
+    def flaky_style(since):
+        seen_calls.append("style")
+        raise ModelError("额度暂时耗尽")
+
+    monkeypatch.setattr(sleeper, "_reflect_self", ok_self)
+    monkeypatch.setattr(sleeper, "_reflect_preferences", ok_prefs)
+    monkeypatch.setattr(sleeper, "_reflect_style", flaky_style)
+    monkeypatch.setattr(sleeper, "_reflect_people_weekly", lambda since, errors=None: [])
+
+    first = sleeper.run(now=T0)
+    assert first.errors
+    assert c.index.get_meta(LAST_SLEEP) is not None
+    assert c.index.get_meta(LAST_IDENTITY) is None
+    assert sleeper.catch_up_due(T0 + timedelta(minutes=10))
+    assert seen_calls == ["self", "prefs", "style"]
+
+    # 修复 style 后补跑：已完成的 self/prefs 不应重复调用，完成后清空进度并写入 LAST_IDENTITY
+    def ok_style(since):
+        seen_calls.append("style2")
+        return True
+
+    monkeypatch.setattr(sleeper, "_reflect_style", ok_style)
+    second = sleeper.catch_up(now=T0 + timedelta(minutes=30))
+    assert not second.errors
+    assert seen_calls == ["self", "prefs", "style", "style2"]
+    assert c.index.get_meta(LAST_IDENTITY) is not None
+    assert c.index.get_meta(WEEKLY_PROGRESS) == ""
+    assert not sleeper.catch_up_due(T0 + timedelta(minutes=31))
+
+
+def test_catch_up_writes_missing_journal_when_daily_sleep_already_completed(c, monkeypatch):
+    yesterday = _local(2026, 11, 19, 18, 0)
+    morning = _local(2026, 11, 20, 4, 5)
+    add_episode(c, "昨晚聊了旧书", yesterday)
+    c.index.set_meta(LAST_IDENTITY, yesterday.isoformat())
+
+    sleeper = Sleeper(c)
+    orig_journal = Sleeper._journal
+    fail_once = {"flag": True}
+
+    def broken_once(self, episodes, notes, key, dt):
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise ModelError("写日记超时")
+        return orig_journal(self, episodes, notes, key, dt)
+
+    monkeypatch.setattr(sleeper, "_journal", broken_once.__get__(sleeper, Sleeper))
+    first = sleeper.run(now=morning)
+    assert first.errors
+    assert not sleeper.due(morning + timedelta(minutes=10))
+    assert sleeper.catch_up_due(morning + timedelta(minutes=10))
+    assert not (c.layout.journal_dir / "2026-11-19.md").exists()
+
+    rotated = {"calls": 0}
+
+    def count_rotate(reason):
+        rotated["calls"] += 1
+        return 0
+
+    monkeypatch.setattr(c, "rotate_chat_sessions", count_rotate)
+    caught = sleeper.catch_up(now=morning + timedelta(minutes=30))
+    assert not caught.errors
+    assert caught.journal == str(c.layout.journal_dir / "2026-11-19.md")
+    assert (c.layout.journal_dir / "2026-11-19.md").exists()
+    assert rotated["calls"] == 0
+    assert not sleeper.catch_up_due(morning + timedelta(minutes=31))
+
+
+def test_maintenance_startup_catch_up_and_midnight_boundary(c, monkeypatch):
+    clock = {"now": _local(2026, 11, 20, 1, 30)}  # 凌晨 01:30（不到 sleep.hour=4）重启
+    yesterday = _local(2026, 11, 19, 14, 0)
+    add_episode(c, "昨天下午一起摸鱼", yesterday)
+    c.index.set_meta(LAST_SLEEP, _local(2026, 11, 18, 4, 5).isoformat())
+    c.index.set_meta(LAST_IDENTITY, _local(2026, 11, 18, 4, 5).isoformat())
+
+    sleeper = Sleeper(c)
+    daily = make_daily_runner(
+        sleeper,
+        clock=lambda: clock["now"],
+        retry_delay=timedelta(minutes=30),
+    )
+    bot = QQBot(
+        c,
+        QQConfig(bot_account="1000", groups=[]),
+        client=FakeClient(),
+        rng=random.Random(1),
+        clock=lambda: clock["now"],
+        on_daily=daily,
+    )
+    try:
+        # 1. 启动后先等 backfill 完成，再立即补睡（即使当前是 01:30 < 04:00）
+        async def run_startup_once():
+            live = {"e1"}
+            bot._backfill_live_sets.append(live)
+
+            async def release_backfill():
+                await asyncio.sleep(0.05)
+                bot._backfill_live_sets.remove(live)
+
+            asyncio.create_task(release_backfill())
+            task = asyncio.create_task(bot._maintenance(every=60.0, startup_delay=0.01))
+            for _ in range(50):
+                if not sleeper.due(clock["now"]):
+                    break
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run_startup_once())
+        assert not sleeper.due(clock["now"])
+
+        # 2. 进入下一个睡眠日（04:05），maintenance_tick 仍会正常执行当天睡眠并写 11-19 日记
+        clock["now"] = _local(2026, 11, 20, 4, 5)
+        asyncio.run(bot.maintenance_tick())
+        assert (c.layout.journal_dir / "2026-11-19.md").exists()
+
+        # 3. 失败后遵守 retry_delay，冷却过后再次触发重试成功
+        clock["now"] = _local(2026, 11, 21, 4, 5)
+        fail = {"on": True}
+        orig_extract = c.extract_pending
+
+        def flaky_extract(**kw):
+            if fail["on"] and kw.get("force"):
+                raise ModelError("临时失败")
+            return orig_extract(**kw)
+
+        monkeypatch.setattr(c, "extract_pending", flaky_extract)
+        asyncio.run(bot.maintenance_tick())
+        assert sleeper.due(clock["now"])  # 首次失败
+
+        clock["now"] = _local(2026, 11, 21, 4, 15)  # 冷却期内不重试
+        fail["on"] = False
+        asyncio.run(bot.maintenance_tick())
+        assert sleeper.due(clock["now"])
+
+        clock["now"] = _local(2026, 11, 21, 4, 36)  # 超过 30 分钟冷却，重试成功
+        asyncio.run(bot.maintenance_tick())
+        assert not sleeper.due(clock["now"])
+    finally:
+        bot.close()

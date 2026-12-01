@@ -8,6 +8,7 @@ from companion.memory.layout import (
     init_memory,
     load_manifest,
 )
+from companion.memory.lexicon import LexiconBook, LexiconEntry, MatchedLexicon
 from companion.memory.people import (
     DEFAULT_FAMILIARITY,
     FAMILIARITY_LEVELS,
@@ -36,6 +37,9 @@ __all__ = [
     "EventLog",
     "MemoryFormatError",
     "MemoryLayout",
+    "LexiconBook",
+    "LexiconEntry",
+    "MatchedLexicon",
     "init_memory",
     "load_manifest",
 ]

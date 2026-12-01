@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -36,6 +38,9 @@ log = logging.getLogger(__name__)
 
 LAST_SLEEP = "sleep:last"
 LAST_IDENTITY = "sleep:last_identity"
+WEEKLY_PROGRESS = "sleep:weekly_progress"
+JOURNAL_CATCHUP_DAYS = 7
+MAX_JOURNAL_CATCHUP_DAYS = 30
 DUPLICATE_COSINE = 0.95
 
 PERSON_SECTIONS = ["偏好", "关系与称呼", "共同经历", "只对 ta 使用的说法"]
@@ -204,14 +209,20 @@ class SleepReport:
     style_reflected: bool = False
     familiarity_updated: list[str] = field(default_factory=list)
     journal: str | None = None
+    journals: list[str] = field(default_factory=list)
     planned: bool = False  # 新一天的安排已经有了
     threads_rotated: int = 0
+    lexicon_faded: int = 0
+    lexicon_dormant: int = 0
+    lexicon_learned: int = 0
     errors: list[str] = field(default_factory=list)
 
 
 class Sleeper:
     def __init__(self, companion: Companion) -> None:
         self.c = companion
+        self._weekly_done_people: set[str] | None = None
+        self._on_weekly_person_done: Callable[[str], None] | None = None
 
     def due(self, now: datetime | None = None) -> bool:
         """这一天（从睡眠钟点算起）还没睡过。记在索引里，服务重启也不会让她一天睡好几次。"""
@@ -219,10 +230,74 @@ class Sleeper:
         last = self._last(LAST_SLEEP)
         return last is None or last < day_start(now, self.c.config.sleep.hour)
 
+    def weekly_due(self, now: datetime | None = None) -> bool:
+        """距上次 7 天反思已过够配置的天数（按睡眠日计算，不因补跑时间漂移）。"""
+        now = now or datetime.now(UTC)
+        last_identity = self._last(LAST_IDENTITY)
+        if last_identity is None:
+            return True
+        start_hour = self.c.config.sleep.hour
+        return (
+            day_key(now, start_hour) - day_key(last_identity, start_hour)
+        ).days >= self.c.config.sleep.identity_every_days
+
+    def _journal_window_start(self, now: datetime, last: datetime | None) -> date:
+        start_hour = self.c.config.sleep.hour
+        today = day_key(now, start_hour)
+        default_start = today - timedelta(days=JOURNAL_CATCHUP_DAYS)
+        earliest_allowed = today - timedelta(days=MAX_JOURNAL_CATCHUP_DAYS)
+        if last is None:
+            return default_start
+        return max(earliest_allowed, min(default_start, day_key(last, start_hour)))
+
+    def _journal_materials(
+        self, now: datetime, *, last: datetime | None = None
+    ) -> list[tuple[str, list[Episode], str]]:
+        start_hour = self.c.config.sleep.hour
+        today = day_key(now, start_hour)
+        start_day = self._journal_window_start(now, last)
+        missing_days: list[date] = []
+        d = start_day
+        while d < today:
+            if not (self.c.layout.journal_dir / f"{d.isoformat()}.md").exists():
+                missing_days.append(d)
+            d += timedelta(days=1)
+        if not missing_days:
+            return []
+        first_day = missing_days[0]
+        window_start = datetime(
+            first_day.year, first_day.month, first_day.day, start_hour
+        ).astimezone()
+        by_day: dict[date, list[Episode]] = defaultdict(list)
+        for ep in self.c.index.episodes_started_since(window_start):
+            if ep.state == "dormant" or ep.channel.startswith("self:"):
+                continue
+            ep_day = day_key(ep.started_at, start_hour)
+            if first_day <= ep_day < today:
+                by_day[ep_day].append(ep)
+        out: list[tuple[str, list[Episode], str]] = []
+        for day in missing_days:
+            key = day.isoformat()
+            eps = by_day.get(day, [])
+            notes = self.c.life.day_notes(key)
+            if eps or notes:
+                out.append((key, eps, notes))
+        return out
+
+    def missing_journal_days(self, now: datetime | None = None) -> list[str]:
+        now = now or datetime.now(UTC)
+        return [key for key, _, _ in self._journal_materials(now)]
+
+    def catch_up_due(self, now: datetime | None = None) -> bool:
+        """今天虽已睡过，但仍有未完成的 7 天反思或漏写的日记。"""
+        now = now or datetime.now(UTC)
+        return self.weekly_due(now) or bool(self.missing_journal_days(now))
+
     def run(self, now: datetime | None = None) -> SleepReport:
         now = now or datetime.now(UTC)
         report = SleepReport()
-        last = self._last(LAST_SLEEP) or now - timedelta(days=1)
+        last_before = self._last(LAST_SLEEP)
+        last = last_before or now - timedelta(days=1)
 
         try:
             report.extracted = len(self.c.extract_pending(force=True, now=now))
@@ -233,6 +308,11 @@ class Sleeper:
             return report
         report.faded, report.dormant = self._forget(now)
         report.merged = self._merge_duplicates(now)
+        if self.c.config.lexicon.enabled:
+            report.lexicon_faded, report.lexicon_dormant = self.c.lexicon.decay(now)
+            resolved = self.c._resolve_lexicon_safe(now=now)
+            if resolved is not None:
+                report.lexicon_learned = len(resolved.activated)
 
         new_episodes = self.c.index.episodes_created_since(last)
         new_facts = self.c.index.facts_created_since(last)
@@ -250,63 +330,161 @@ class Sleeper:
             except ModelError as e:
                 report.errors.append(f"反思 {pid}：{e}")
 
-        last_identity = self._last(LAST_IDENTITY)
-        every = timedelta(days=self.c.config.sleep.identity_every_days)
-        if last_identity is None or now - last_identity >= every:
-            since = last_identity or now - every
-            weekly_ok = True
-            try:
-                report.identity_reflected = self._reflect_self(since)
-            except ModelError as e:
-                weekly_ok = False
-                report.errors.append(f"自我反思：{e}")
-            try:
-                report.preferences_reflected = self._reflect_preferences(since)
-            except ModelError as e:
-                weekly_ok = False
-                report.errors.append(f"喜好审视：{e}")
-            if (
-                report.preferences_reflected
-                and self.c.appearance.needs_outfit_refresh()
-                and self.c.gateway.subscription_available(now)
-            ):
-                try:
-                    self.c.refresh_outfit_sheet(now=now)
-                except (ModelError, OSError) as e:
-                    report.errors.append(f"服装设定图更新：{e}")
-            try:
-                report.style_reflected = self._reflect_style(since)
-            except ModelError as e:
-                weekly_ok = False
-                report.errors.append(f"表达风格审视：{e}")
-            before_errors = len(report.errors)
-            report.familiarity_updated = self._reflect_people_weekly(
-                since, errors=report.errors
-            )
-            if len(report.errors) > before_errors:
-                weekly_ok = False
-            if weekly_ok:
-                self.c.index.set_meta(LAST_IDENTITY, now.isoformat())
+        self._run_weekly_reflection(now, report)
 
-        # 日记写的是“上次睡到现在”这段时间，记在这段时间中点所在的那一天
-        key = day_key(last + (now - last) / 2, self.c.config.sleep.hour).isoformat()
-        today = [
-            ep
-            for ep in new_episodes
-            if ep.state != "dormant" and not ep.channel.startswith("self:")  # 自己做的事见 notes
-        ]
-        notes = self.c.life.day_notes(key)
-        if today or notes:
-            try:
-                report.journal = self._journal(today, notes, key, now)
-            except ModelError as e:
-                report.errors.append(f"日记：{e}")
+        wrote_completed = self._catch_up_journals(now, report, last=last_before)
+        start_hour = self.c.config.sleep.hour
+        today_key = day_key(now, start_hour)
+        if not wrote_completed and (
+            last_before is None or day_key(last_before, start_hour) == today_key
+        ):
+            today_eps = [
+                ep
+                for ep in new_episodes
+                if ep.state != "dormant"
+                and not ep.channel.startswith("self:")  # 自己做的事见 notes
+                and day_key(ep.started_at, start_hour) == today_key
+            ]
+            today_str = today_key.isoformat()
+            notes = self.c.life.day_notes(today_str)
+            today_exists = (self.c.layout.journal_dir / f"{today_str}.md").exists()
+            if today_eps or (notes and not today_exists):
+                try:
+                    path = self._journal(today_eps, notes, today_str, now)
+                    report.journals.append(path)
+                    report.journal = path
+                except ModelError as e:
+                    report.errors.append(f"日记：{e}")
 
         report.planned = self.c.life.ensure_plan(now) is not None
         report.threads_rotated = self.c.rotate_chat_sessions("sleep")
         self.c.index.set_meta(LAST_SLEEP, now.isoformat())
         commit_memory(self.c.layout, self.c.name, _summary(report, now))
         return report
+
+    def catch_up(self, now: datetime | None = None) -> SleepReport:
+        """单独补跑未完成的 7 天反思或漏写的日记，不重复日常睡眠与线程轮换。"""
+        now = now or datetime.now(UTC)
+        report = SleepReport()
+        if not self.catch_up_due(now):
+            return report
+        try:
+            report.extracted = len(self.c.extract_pending(force=False, now=now))
+        except ModelError as e:
+            report.errors.append(f"整理会话：{e}")
+            return report
+        self._run_weekly_reflection(now, report)
+        self._catch_up_journals(now, report)
+        if (
+            report.extracted
+            or report.identity_reflected
+            or report.preferences_reflected
+            or report.style_reflected
+            or report.familiarity_updated
+            or report.journals
+        ):
+            commit_memory(
+                self.c.layout, self.c.name, _summary(report, now, prefix="补记反思与日记")
+            )
+        return report
+
+    def _run_weekly_reflection(self, now: datetime, report: SleepReport) -> None:
+        if not self.weekly_due(now):
+            return
+        anchor = self.c.index.get_meta(LAST_IDENTITY) or ""
+        every = timedelta(days=self.c.config.sleep.identity_every_days)
+        since = self._last(LAST_IDENTITY) or now - every
+        done: set[str] = set()
+        raw_progress = self.c.index.get_meta(WEEKLY_PROGRESS)
+        if raw_progress:
+            try:
+                progress = json.loads(raw_progress)
+            except ValueError:
+                progress = None
+            if isinstance(progress, dict) and progress.get("anchor") == anchor:
+                raw_since = progress.get("since")
+                if isinstance(raw_since, str):
+                    try:
+                        since = datetime.fromisoformat(raw_since)
+                        done = {str(x) for x in progress.get("done") or []}
+                    except ValueError:
+                        done = set()
+
+        def save_progress() -> None:
+            self.c.index.set_meta(
+                WEEKLY_PROGRESS,
+                json.dumps(
+                    {"anchor": anchor, "since": since.isoformat(), "done": sorted(done)},
+                    ensure_ascii=False,
+                ),
+            )
+
+        weekly_ok = True
+        if "self" not in done:
+            try:
+                report.identity_reflected = self._reflect_self(since)
+                done.add("self")
+                save_progress()
+            except ModelError as e:
+                weekly_ok = False
+                report.errors.append(f"自我反思：{e}")
+
+        if "preferences" not in done:
+            try:
+                report.preferences_reflected = self._reflect_preferences(since)
+                done.add("preferences")
+                save_progress()
+            except ModelError as e:
+                weekly_ok = False
+                report.errors.append(f"喜好审视：{e}")
+        if (
+            report.preferences_reflected
+            and self.c.appearance.needs_outfit_refresh()
+            and self.c.gateway.subscription_available(now)
+        ):
+            try:
+                self.c.refresh_outfit_sheet(now=now)
+            except (ModelError, OSError) as e:
+                report.errors.append(f"服装设定图更新：{e}")
+
+        if "style" not in done:
+            try:
+                report.style_reflected = self._reflect_style(since)
+                done.add("style")
+                save_progress()
+            except ModelError as e:
+                weekly_ok = False
+                report.errors.append(f"表达风格审视：{e}")
+
+        before_errors = len(report.errors)
+        self._weekly_done_people = {
+            k.removeprefix("person:") for k in done if k.startswith("person:")
+        }
+        self._on_weekly_person_done = lambda pid: (done.add(f"person:{pid}"), save_progress())
+        try:
+            report.familiarity_updated = self._reflect_people_weekly(since, errors=report.errors)
+        finally:
+            self._weekly_done_people = None
+            self._on_weekly_person_done = None
+        if len(report.errors) > before_errors:
+            weekly_ok = False
+
+        if weekly_ok:
+            self.c.index.set_meta(LAST_IDENTITY, now.isoformat())
+            self.c.index.set_meta(WEEKLY_PROGRESS, "")
+
+    def _catch_up_journals(
+        self, now: datetime, report: SleepReport, *, last: datetime | None = None
+    ) -> bool:
+        for key, eps, notes in self._journal_materials(now, last=last):
+            try:
+                path = self._journal(eps, notes, key, now)
+            except ModelError as e:
+                report.errors.append(f"日记（{key}）：{e}")
+                continue
+            report.journals.append(path)
+            report.journal = path
+        return bool(report.journals)
 
     # ---- 遗忘 ----
 
@@ -500,12 +678,16 @@ class Sleeper:
         peer_bots = set(self.c.config.qq.peer_bots)
         updated: list[str] = []
 
+        seen: set[str] = set()
         for raw_pid in sorted(touched):
             person = self.c.people.get(raw_pid)
             if person is None or person.merged_into:
                 continue
             pid = person.person_id
-            if pid in updated:
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if self._weekly_done_people is not None and pid in self._weekly_done_people:
                 continue
             try:
                 changed = self._reflect_one_person_weekly(
@@ -522,6 +704,8 @@ class Sleeper:
                 if errors is not None:
                     errors.append(f"熟络度审视 {pid}：{e}")
                 continue
+            if self._on_weekly_person_done is not None:
+                self._on_weekly_person_done(pid)
             if changed:
                 updated.append(pid)
         if updated:
@@ -644,7 +828,7 @@ class Sleeper:
 
     def _journal(self, episodes: list[Episode], notes: str, key: str, now: datetime) -> str:
         lines = "\n".join(f"- {e.started_at.astimezone():%H:%M} {e.summary}" for e in episodes)
-        user = f"今天的经历：\n{lines or '（今天没怎么和人聊天）'}"
+        user = f"日期：{key}\n今天的经历：\n{lines or '（今天没怎么和人聊天）'}"
         if notes:
             user += f"\n\n今天自己的状态：\n{notes}"
         result = self.c.gateway.chat(
@@ -747,8 +931,8 @@ def _render_sections(sections: dict[str, list[str]]) -> str:
     return "\n\n".join(parts)
 
 
-def _summary(report: SleepReport, now: datetime) -> str:
-    bits = [f"睡眠 {now.astimezone():%m-%d}"]
+def _summary(report: SleepReport, now: datetime, *, prefix: str = "睡眠") -> str:
+    bits = [f"{prefix} {now.astimezone():%m-%d}"]
     if report.extracted:
         bits.append(f"整理 {report.extracted} 段会话")
     if report.faded or report.dormant:
@@ -765,6 +949,13 @@ def _summary(report: SleepReport, now: datetime) -> str:
         bits.append("更新了表达风格")
     if report.familiarity_updated:
         bits.append(f"校准了 {len(report.familiarity_updated)} 个人的熟络度与说话方式")
+    if report.journals:
+        bits.append(f"写了 {len(report.journals)} 篇日记" if len(report.journals) > 1 else "写了日记")
+    if report.lexicon_learned or report.lexicon_faded or report.lexicon_dormant:
+        bits.append(
+            f"黑话词典新懂 {report.lexicon_learned} 条"
+            f"（淡忘 {report.lexicon_faded}、沉睡 {report.lexicon_dormant}）"
+        )
     if report.planned:
         bits.append("排好了今天的安排")
     return "：".join([bits[0], "，".join(bits[1:]) or "没有变化"])

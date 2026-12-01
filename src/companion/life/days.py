@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -142,6 +143,8 @@ PLAN_PROMPT = """你是{name}，一个 AI。新的一天开始了，
 - 种子里写的往事是以前发生的，今天不要再发生一遍。
 - 不要写和具体的人（群友、主人）之间的互动，那些只能来自真实发生的事。
 - mood 是今天的心情基调（一个短语），可以受昨天的心情和日记影响；reading 是今天在读或在看的东西。
+- 遵守【读书轮换与防重复】里的提示：不要重复最近读过的篇目，
+  同一位作家读完后及时换到本轮待读的其他作家。
 json 格式：{{"mood": "...", "reading": "...", "slots": {{{slots}}}, "small_things": ["..."]}}"""
 
 PLAN_SCHEMA: dict[str, Any] = {
@@ -162,8 +165,28 @@ PLAN_SCHEMA: dict[str, Any] = {
 }
 
 
+def _parse_plan(data: dict[str, Any]) -> DayPlan:
+    slots = data.get("slots")
+    if not isinstance(slots, dict) or not any(str(slots.get(n, "")).strip() for n in SLOT_NAMES):
+        raise ModelError("生成的安排里没有时段")
+    return DayPlan(
+        mood=_clip(data.get("mood"), 20),
+        reading=_clip(data.get("reading"), 40),
+        slots={n: _clip(slots.get(n), 60) for n in SLOT_NAMES},
+        small_things=[_clip(x, 60) for x in (data.get("small_things") or [])[:3] if str(x).strip()],
+    )
+
+
 def generate_plan(
-    gateway: ModelGateway, *, name: str, seed: str, recent: str, now: datetime, start_hour: int
+    gateway: ModelGateway,
+    *,
+    name: str,
+    seed: str,
+    recent: str,
+    now: datetime,
+    start_hour: int,
+    reading_guidance: str = "",
+    validate_reading: Callable[[str], str | None] | None = None,
 ) -> DayPlan:
     d = day_key(now, start_hour)
     weekday = "周" + "一二三四五六日"[d.weekday()]
@@ -177,18 +200,30 @@ def generate_plan(
         f"【种子】\n{seed.strip() or '（无）'}\n\n"
         f"【最近几天】\n{recent.strip() or '（还没有记录）'}"
     )
-    data, _ = gateway.chat_json(
-        [ChatMessage("system", system), ChatMessage("user", user)], PLAN_SCHEMA, purpose="plan"
-    )
-    slots = data.get("slots")
-    if not isinstance(slots, dict) or not any(str(slots.get(n, "")).strip() for n in SLOT_NAMES):
-        raise ModelError("生成的安排里没有时段")
-    return DayPlan(
-        mood=_clip(data.get("mood"), 20),
-        reading=_clip(data.get("reading"), 40),
-        slots={n: _clip(slots.get(n), 60) for n in SLOT_NAMES},
-        small_things=[_clip(x, 60) for x in (data.get("small_things") or [])[:3] if str(x).strip()],
-    )
+    if reading_guidance.strip():
+        user += f"\n\n【读书轮换与防重复】\n{reading_guidance.strip()}"
+    messages = [ChatMessage("system", system), ChatMessage("user", user)]
+    data, _ = gateway.chat_json(messages, PLAN_SCHEMA, purpose="plan")
+    plan = _parse_plan(data)
+    if validate_reading is not None:
+        issue = validate_reading(plan.reading)
+        if issue:
+            log.warning("今日书单违反轮换规则，重试一次：%s", issue)
+            retry_messages = [
+                *messages,
+                ChatMessage("assistant", json.dumps(data, ensure_ascii=False)),
+                ChatMessage(
+                    "user",
+                    f"今天的 reading 不合要求：{issue}\n"
+                    "请保持其他时段合理，只改写 reading（及相关读书时段）后重新输出完整 json。",
+                ),
+            ]
+            try:
+                retry_data, _ = gateway.chat_json(retry_messages, PLAN_SCHEMA, purpose="plan")
+                plan = _parse_plan(retry_data)
+            except ModelError as e:
+                log.warning("书单轮换重试失败，保留初次结果：%s", e)
+    return plan
 
 
 def _clip(value: Any, limit: int) -> str:

@@ -79,6 +79,10 @@ class MemoryLayout:
         return self.root / "media"
 
     @property
+    def lexicon_dir(self) -> Path:
+        return self.root / "lexicon"
+
+    @property
     def index_path(self) -> Path:
         return self.root / "index.sqlite"
 

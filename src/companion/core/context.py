@@ -17,13 +17,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from companion.config import QQConfig, RetrievalConfig
+from companion.config import LexiconConfig, QQConfig, RetrievalConfig
 from companion.core.retrieval import HybridRetriever
 from companion.media import image_refs
 from companion.memory import forgetting
 from companion.memory.events import Event, EventLog
 from companion.memory.index import Episode, Fact, MemoryIndex, MemoryKind
 from companion.memory.layout import MemoryLayout
+from companion.memory.lexicon import LexiconBook, MatchedLexicon
 from companion.memory.people import SELF_ID, PeopleRegistry, Person
 from companion.memory.textsearch import index_text
 from companion.models.openai_compat import ChatMessage
@@ -89,7 +90,13 @@ _TALK_RULES = (
     "聊天中和对方达成约定、承诺定期做某件事或对方提出修改/解除约定时，主动用【约定】/【修改约定】/【解除约定】登记，"
     "没登记就不要说“等下来找你”“以后每天给你画”这类做不到的话。\n"
     "- 消息里的“[图片（没看）]”“[表情包（没看）]”表示你没看到那张图，不要猜里面是什么。\n"
-    "- “（托腮）”这类动作描写，只在对方先这样写时才接。"
+    "- “（托腮）”这类动作描写，只在对方先这样写时才接。\n"
+    "- 遇到词典里没有、拿不准真实含义的网络梗、缩写、“XX文学”或奇怪黑话且当前有联网搜索工具时，"
+    "不要望文生义硬猜，立刻静默调用搜索工具（如【搜索：词条 什么梗】）查清楚再自然回复；"
+    "查梗时不要先发“我查一下”这类过渡语，更不要只口头说去查却不调用工具；"
+    "搜不到可能是群内私梗，坦然说没听过即可，不要装懂。\n"
+    "- 听懂梗或黑话时以听懂为主，保持你温柔安静的底色；只在气氛刚好且熟络度允许时轻巧接半句，"
+    "不刻意堆梗，低俗或过界的梗只听懂不主动说。"
 )
 _QQ_GROUP_RULES = (
     "- 群里要 @ 某人时（比如让别的机器人执行指令），"
@@ -162,6 +169,7 @@ class ContextBundle:
     standing_fact_ids: list[str] = field(default_factory=list)
     session_key: str | None = None
     session_messages: list[ChatMessage] | None = None
+    matched_lexicon: list[MatchedLexicon] = field(default_factory=list)
 
 
 class ContextAssembler:
@@ -177,6 +185,8 @@ class ContextAssembler:
         config: RetrievalConfig,
         life: Life | None = None,
         qq: QQConfig | None = None,
+        lexicon: LexiconBook | None = None,
+        lexicon_cfg: LexiconConfig | None = None,
     ) -> None:
         self.name = persona_name
         self.layout = layout
@@ -187,6 +197,8 @@ class ContextAssembler:
         self.cfg = config
         self.life = life  # 今日状态与心情（没有就不加这两段）
         self.qq = qq  # QQ 上能用的小动作（表情回应、戳一戳、语音）
+        self.lexicon = lexicon
+        self.lexicon_cfg = lexicon_cfg or LexiconConfig()
 
     def build(
         self,
@@ -223,11 +235,21 @@ class ContextAssembler:
         skip = {("fact", f.id) for f in facts} | {("episode", e.id) for e in shared}
         recalled = self._recall(query, now, skip, channel=channel, person_id=person_id)
         dialogue, openings = self._recent(channel, now, show_image_refs)
+        matched_lexicon = self._match_lexicon(query, dialogue, channel=channel, now=now)
 
         qq_group = body == "qq" and channel.startswith("group:")
         stable = self._stable(reply_mode, sticker_emotions, extra_sections, qq_group, body == "qq")
         dynamic = self._dynamic(
-            person, person_id, body, channel, facts, shared, recalled, openings, now
+            person,
+            person_id,
+            body,
+            channel,
+            facts,
+            shared,
+            recalled,
+            matched_lexicon,
+            openings,
+            now,
         )
         if dynamic_sections:
             dynamic = "\n\n".join([*dynamic_sections, dynamic])
@@ -240,7 +262,9 @@ class ContextAssembler:
         messages = [ChatMessage("system", prompt), *dialogue]
         if initiative is not None:
             messages.append(ChatMessage("system", initiative))
-            return ContextBundle(prompt, messages, recalled, [f.id for f in facts])
+            return ContextBundle(
+                prompt, messages, recalled, [f.id for f in facts], matched_lexicon=matched_lexicon
+            )
         unrecorded_user = (
             [ChatMessage("user", query)] if (not dialogue or dialogue[-1].role != "user") else []
         )
@@ -284,6 +308,7 @@ class ContextAssembler:
             facts=facts,
             shared=shared,
             recalled=recalled,
+            matched_lexicon=matched_lexicon,
             now=now,
         )
         footer = self._turn_footer(person, person_id, body, channel, reply_mode, reminder, now)
@@ -294,6 +319,7 @@ class ContextAssembler:
             [f.id for f in facts],
             f"{body}/{channel}",
             [*prefix, *history, *unrecorded_user, footer],
+            matched_lexicon=matched_lexicon,
         )
 
     _SHARED_STOPWORDS = frozenset(
@@ -366,6 +392,35 @@ class ContextAssembler:
     def mark_recalled(self, bundle: ContextBundle, now: datetime | None = None) -> None:
         for r in bundle.recalled:
             self.index.mark_recalled(r.kind, r.memory_id, now=now)
+        if self.lexicon is not None:
+            for m in bundle.matched_lexicon:
+                self.lexicon.mark_recalled(m.entry.id, now=now)
+
+    def _match_lexicon(
+        self, query: str, dialogue: list[ChatMessage], *, channel: str, now: datetime
+    ) -> list[MatchedLexicon]:
+        if self.lexicon is None or not self.lexicon_cfg.enabled:
+            return []
+        window = max(0, self.lexicon_cfg.context_window_messages)
+        recent_texts = [m.content for m in dialogue[-window:]] if window else []
+        return self.lexicon.match(
+            [query, *recent_texts],
+            channel=channel,
+            now=now,
+            limit=self.lexicon_cfg.max_injected,
+        )
+
+    @staticmethod
+    def _format_lexicon_line(m: MatchedLexicon) -> str:
+        e = m.entry
+        policy = (
+            "仅听懂含义，不要主动说出口"
+            if e.use_policy == "understand_only"
+            else "以听懂为主，气氛合适时可轻巧接半句"
+        )
+        hint = f" {e.usage_hint}" if e.usage_hint else ""
+        fade = "（印象有点淡了）" if m.faded else ""
+        return f"- 「{e.term}」：{e.meaning}{fade}（{policy}。{hint.strip()}）"
 
     # ---- 组成部分 ----
 
@@ -539,6 +594,7 @@ class ContextAssembler:
         facts: list[Fact],
         shared: list[Episode],
         recalled: list[Recalled],
+        matched_lexicon: list[MatchedLexicon],
         now: datetime,
     ) -> list[ChatMessage]:
         """构造持久会话的模块化设定段，按内容哈希或事件号增量投递。"""
@@ -584,6 +640,15 @@ class ContextAssembler:
                     event_id=f"recall:{r.kind}:{r.memory_id}:{int(r.faded)}",
                 )
             )
+        for m in matched_lexicon:
+            line = self._format_lexicon_line(m)
+            blocks.append(
+                ChatMessage(
+                    "system",
+                    "【听懂的黑话与梗（按需参考，不要刻意堆梗）】\n" + line,
+                    event_id=f"lexicon:{m.entry.id}:{_digest(line)}",
+                )
+            )
         if self.life is not None:
             for s in self.life.sections(person_id, channel, now):
                 if s.startswith("【你现在的心情】"):
@@ -624,6 +689,7 @@ class ContextAssembler:
         facts: list[Fact],
         shared: list[Episode],
         recalled: list[Recalled],
+        matched_lexicon: list[MatchedLexicon],
         openings: list[str],
         now: datetime,
     ) -> str:
@@ -645,6 +711,11 @@ class ContextAssembler:
                 for r in recalled
             ]
             sections.append(_section("此刻想起的相关记忆（越靠前越清晰）", "\n".join(lines)))
+        if matched_lexicon:
+            lines = [self._format_lexicon_line(m) for m in matched_lexicon]
+            sections.append(
+                _section("当前对话涉及的黑话与梗（以听懂为主，不要刻意堆梗）", "\n".join(lines))
+            )
         if self.life is not None:
             sections += self.life.sections(person_id, channel, now)
         if len(openings) >= 3:
