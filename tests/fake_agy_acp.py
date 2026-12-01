@@ -8,6 +8,7 @@ import select
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +21,13 @@ fail = os.environ.get("FAKE_AGY_FAIL", "")
 req_perm = os.environ.get("FAKE_AGY_REQUEST_PERMISSION", "") == "1"
 no_cfg_opt = os.environ.get("FAKE_AGY_NO_CONFIG_OPTION", "") == "1"
 slow_ms = int(os.environ.get("FAKE_AGY_SLOW_MS", "0"))
+call_mcp = os.environ.get("FAKE_AGY_CALL_MCP", "") == "1"
+mcp_tool_name = os.environ.get("FAKE_AGY_MCP_TOOL", "")
+mcp_tool_arg = os.environ.get("FAKE_AGY_MCP_ARG", "")
+gen_image = os.environ.get("FAKE_AGY_GEN_IMAGE", "") == "1"
+outside_uri = os.environ.get("FAKE_AGY_OUTSIDE_URI", "") == "1"
+fake_gemini_home = os.environ.get("FAKE_AGY_GEMINI_HOME", "")
+fake_app_dir = os.environ.get("FAKE_AGY_APP_DIR", "baiying-agy")
 state_path = os.environ.get("FAKE_AGY_STATE_PATH")
 log_path = os.environ.get("FAKE_AGY_LOG")
 
@@ -57,6 +65,25 @@ def save_state() -> None:
 
 
 cancel_event = threading.Event()
+session_mcps: dict[str, list[dict]] = {}
+
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _http_mcp_post(mcp: dict, payload: dict) -> dict:
+    headers = {"Content-Type": "application/json"}
+    for h in mcp.get("headers") or []:
+        headers[h["name"]] = h["value"]
+    req = urllib.request.Request(
+        mcp["url"],
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with _LOCAL_OPENER.open(req, timeout=5) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
 
 
 def main() -> None:
@@ -82,16 +109,17 @@ def main() -> None:
                 }
             )
         elif method == "session/new":
-            assert params.get("mcpServers") == []
             sp = ((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}
-            assert "对话代理" in sp.get("append", "")
+            assert "对话代理" in sp.get("append", "") or "画师" in sp.get("append", "")
             sid = uuid4().hex
             state[sid] = []
+            session_mcps[sid] = list(params.get("mcpServers") or [])
             save_state()
             send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
         elif method == "session/resume":
             sid = params["sessionId"]
             if sid in state:
+                session_mcps[sid] = list(params.get("mcpServers") or [])
                 send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
             else:
                 err = {"code": -32004, "message": "session not found"}
@@ -167,7 +195,79 @@ def main() -> None:
                     continue
 
             images = [b for b in prompt if b.get("type") == "image"]
-            if images:
+            if call_mcp and session_mcps.get(sid):
+                # 先发一个非白名单权限请求（必须被拒）
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCall": {"name": "read_file"},
+                            "options": [
+                                {"optionId": "allow", "kind": "allow_once"},
+                                {"optionId": "deny", "kind": "reject_once"},
+                            ],
+                        },
+                    }
+                )
+                ans1 = read()
+                assert ans1 and ans1["result"]["outcome"]["optionId"] == "deny"
+                # 再发一个白名单 MCP 工具权限请求（必须放行）
+                mcp = session_mcps[sid][0]
+                _http_mcp_post(
+                    mcp, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                )
+                tools_resp = _http_mcp_post(
+                    mcp, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+                )
+                tname = mcp_tool_name or tools_resp["result"]["tools"][0]["name"]
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 902,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCall": {"name": f"mcp_{mcp['name']}_{tname}"},
+                            "options": [
+                                {"optionId": "allow", "kind": "allow_once"},
+                                {"optionId": "deny", "kind": "reject_once"},
+                            ],
+                        },
+                    }
+                )
+                ans2 = read()
+                assert ans2 and ans2["result"]["outcome"]["optionId"] == "allow"
+                call_resp = _http_mcp_post(
+                    mcp,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tname,
+                            "arguments": {"arg": mcp_tool_arg, "content": ""},
+                            "_meta": {"progressToken": "tok-1"},
+                        },
+                    },
+                )
+                items = call_resp["result"]["content"]
+                txt = " ".join(c["text"] for c in items if c.get("type") == "text")
+                out = f"MCP结果：{txt}"
+            elif gen_image:
+                if outside_uri:
+                    out = "图在这里：file:///C:/Windows/outside.png"
+                elif fake_gemini_home:
+                    bdir = Path(fake_gemini_home) / fake_app_dir / "brain" / sid
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    img_file = bdir / "generated_art.png"
+                    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake-art")
+                    out = f"画好了：[图](file:///{img_file.as_posix()})"
+                else:
+                    out = "没有画出来"
+            elif images:
                 out = f"我看到了 {len(images)} 张图"
             elif "JSON Schema" in text:
                 out = '{"ok": true}'

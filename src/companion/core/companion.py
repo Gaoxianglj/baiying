@@ -33,6 +33,7 @@ from companion.memory.events import Event
 from companion.memory.index import Fact, MemoryIndex, MemoryKind
 from companion.memory.layout import MemoryLayout, commit_memory, ensure_gitignore, update_manifest
 from companion.memory.lexicon import LexiconBook
+from companion.models.agy_backend import AGY_LIFE_INSTRUCTIONS, AgyBackend
 from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
 from companion.models.factory import build_embedder, build_gateway
 from companion.models.gateway import ModelGateway
@@ -497,6 +498,7 @@ class Companion:
                 rounds += 1
                 if ctx and ctx.stop_event and ctx.task_id and ctx.stop_event.is_set():
                     raise SkillError("任务已停止")
+                group_prefer = self._group_prefer(ctx)
                 result = self.gateway.chat(
                     messages,
                     purpose="chat",
@@ -504,6 +506,7 @@ class Companion:
                     session_messages=session_messages,
                     session_bootstrap=session_bootstrap,
                     tools=bridge.tools if bridge else None,
+                    **({"prefer": group_prefer} if group_prefer is not None else {}),
                 )
                 found = self.skills.find(result.text, ctx)
                 if found is None or rounds >= 50 or consecutive_failures >= 5:
@@ -702,8 +705,12 @@ class Companion:
             )
         files: list[Path] = []
         base = [m for m in bundle.messages if m.role == "system" or m.event_id is not None]
+        group_prefer = self._group_prefer(ctx)
         try:
-            answer = self.gateway.chat([*base, ChatMessage("skill", note)])
+            answer = self.gateway.chat(
+                [*base, ChatMessage("skill", note)],
+                **({"prefer": group_prefer} if group_prefer is not None else {}),
+            )
             files = self._files_in(answer.text, sender, ctx)
             text = self._take_mood(
                 self.skills.strip_markers(answer.text), ctx.channel, ctx.person_id, None
@@ -1213,12 +1220,39 @@ class Companion:
         )
         return reply, paths
 
-    def _life_backend_factory(self) -> Callable[[], LifeBackend] | None:
-        """做自主活动用的 Codex 进程（能联网搜索、能画图）；阶段 1 仅 Codex 订阅启用自主活动。"""
-        sub = self.config.models.subscription
-        if self.gateway.subscription is None or sub.provider != "codex":
+    def _group_prefer(self, ctx: SkillContext | None) -> str | None:
+        if ctx is None or ctx.private:
             return None
+        setting = self.config.models.subscription.group_chat_backend
+        return setting if setting != "auto" else None
+
+    def _life_backend_factory(self) -> Callable[[], LifeBackend] | None:
+        """做自主活动用的独立订阅进程（能联网搜索、能画图）；没有订阅就没有自主活动。"""
+        if self.gateway.subscription is None:
+            return None
+        sub = self.config.models.subscription
         timeout = self.config.life.activities.timeout_seconds
+        if sub.provider == "agy":
+            workdir = self.config.data_dir / "agy-life"
+            instructions = AGY_LIFE_INSTRUCTIONS.format(name=self.name)
+
+            def make() -> LifeBackend:
+                return AgyBackend.from_agy(
+                    sub.agy_command,
+                    workdir,
+                    app_data_dir=f"{sub.agy_app_data_dir}-life",
+                    model=sub.agy_model,
+                    effort="low",
+                    timeout=timeout,
+                    name="life",
+                    instructions=instructions,
+                    settings_profile="life",
+                    persistent_chats=False,
+                    enable_native_tools=False,
+                )
+
+            return make
+
         workdir = self.config.data_dir / "codex-life"
         instructions = LIFE_INSTRUCTIONS.format(name=self.name)
 

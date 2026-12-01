@@ -1,12 +1,13 @@
 """AGY 订阅后端：通过官方 `agy acp`（Agent Client Protocol over stdio）调用 Antigravity 模型。
 
-做法（基于 2026-12-01 阶段 0 实测）：
+做法（基于 2026-12-01 阶段 0/2 实测）：
 - 使用 `--disable-telemetry --include-default-customizations=false --app-data-dir <相对目录>`：
   隔离在 `~/.gemini/<app_data_dir>/`，不污染主人日常桌面端/CLI 会话与配置，同时复用系统凭据登录态。
-- 写入官方 `permissions.deny` 规则与 `toolPermission="strict"`，彻底禁止读文件、写文件、执行命令、
-  联网抓取及外部 MCP；若服务端仍请求 `session/request_permission`，一律拒绝。
-- 聊天按频道保持持久会话（`session/resume`），`policy` 哈希包含 `"agy"` 与模型/思考强度，切换底座时
-  自动退休旧线程并从事件日志重建；辅助调用使用临时会话并在完成后关闭。
+- talk 配置写入官方 `permissions.deny` 规则与 `toolPermission="strict"`，禁止内置命令、读写文件与
+  URL 访问；若启用原生技能，仅允许 `LocalMcpBridge` 暴露的 `mcp_baiying_*` 白名单工具，其余一切
+  `session/request_permission` 一律拒绝。
+- image / life 配置保留内置生图子代理或搜索，同时封锁本机命令、写文件、本地 URL 与外部 MCP。
+- 聊天按频道保持持久会话（`session/resume`），`policy` 哈希包含 `"agy"`、模型/思考强度与工具表。
 """
 
 from __future__ import annotations
@@ -18,21 +19,36 @@ import logging
 import mimetypes
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import unquote
+from uuid import uuid4
 
 from companion import __version__
+from companion.models.agy_mcp import LocalMcpBridge
 from companion.models.codex_app_server import INSTRUCTIONS, render_prompt
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
 from companion.models.runtime import Observer, RunControl, ToolSet
 from companion.models.sessions import ChatSessions
 
 log = logging.getLogger(__name__)
+
+AGY_IMAGE_INSTRUCTIONS = (
+    "你是一个画师。请调用 image-generator 子代理，按要求画一张图（只画一张）。\n"
+    "如果附了图片，那是参考图：按要求参考它的角色、风格或构图。\n"
+    "不要执行命令，不要写文件，不要访问网页。生成完成后返回保存的文件路径。"
+)
+
+AGY_LIFE_INSTRUCTIONS = """你在陪一个叫“{name}”的 AI 角色度过她的空闲时间：
+替她挑事情、查资料、写东西、画画。可以用内置联网搜索与 image-generator 子代理；
+不要执行命令，不要写文件。按要求输出；要求 JSON 时只输出 JSON。"""
 
 LOCKDOWN_SETTINGS: dict[str, Any] = {
     "agentMode": "",
@@ -48,10 +64,36 @@ LOCKDOWN_SETTINGS: dict[str, Any] = {
             "read_url(*)",
             "execute_url(*)",
             "download_url(*)",
+        ]
+    },
+}
+
+_AUTONOMOUS_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "always-proceed",
+    "enableTerminalSandbox": False,
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
             "mcp(*)",
         ]
     },
 }
+
+SETTINGS_PROFILES: dict[str, dict[str, Any]] = {
+    "talk": LOCKDOWN_SETTINGS,
+    "image": _AUTONOMOUS_SETTINGS,
+    "life": _AUTONOMOUS_SETTINGS,
+}
+
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_FILE_URI_RE = re.compile(r"file:///([^\s\)\]>\"'`]+)", re.IGNORECASE)
 
 _RETRYABLE_HINTS = (
     "429",
@@ -103,19 +145,66 @@ def resolve_agy_command(agy_command: str) -> str:
     raise ModelError(f"找不到 {agy_command}：请先安装 AGY CLI 并登录 Google 账号")
 
 
-def ensure_lockdown_settings(app_data_dir: str, *, gemini_home: Path | None = None) -> Path:
-    """在隔离的 `~/.gemini/<app_data_dir>/settings.json` 写入全量工具禁用规则。"""
+def ensure_lockdown_settings(
+    app_data_dir: str,
+    *,
+    gemini_home: Path | None = None,
+    profile: Literal["talk", "image", "life"] = "talk",
+) -> Path:
+    """在隔离的 `~/.gemini/<app_data_dir>/settings.json` 写入对应安全配置文件。"""
     clean = validate_app_data_dir(app_data_dir)
+    if profile not in SETTINGS_PROFILES:
+        raise ModelError(f"未知的 AGY 配置档：{profile}")
     root = (gemini_home or Path.home() / ".gemini") / clean
     root.mkdir(parents=True, exist_ok=True)
     path = root / "settings.json"
-    path.write_text(json.dumps(LOCKDOWN_SETTINGS, indent=2, ensure_ascii=False), encoding="utf-8")
+    data = json.dumps(SETTINGS_PROFILES[profile], indent=2, ensure_ascii=False)
+    path.write_text(data, encoding="utf-8")
     return path
 
 
 def _is_retryable(text: str) -> bool:
     lower = text.lower()
     return any(h in lower for h in _RETRYABLE_HINTS)
+
+
+def _decode_file_uri(raw: str) -> Path | None:
+    text = unquote(raw).strip()
+    if not text:
+        return None
+    if os.name == "nt" and len(text) >= 2 and text[1] == ":":
+        return Path(text)
+    if text.startswith("/") and os.name == "nt" and len(text) >= 3 and text[2] == ":":
+        return Path(text[1:])
+    return Path("/" + text.lstrip("/"))
+
+
+def _is_generated_image(path: Path, brain_dir: Path) -> bool:
+    try:
+        resolved = path.resolve()
+        rel = resolved.relative_to(brain_dir)
+    except (OSError, ValueError):
+        return False
+    if not resolved.is_file() or resolved.suffix.lower() not in _IMAGE_SUFFIXES:
+        return False
+    return not any(p in {".user_uploaded", ".system_generated"} for p in rel.parts)
+
+
+def _find_brain_image(brain_dir: Path, reply: str) -> Path | None:
+    if not brain_dir.is_dir():
+        return None
+    resolved_brain = brain_dir.resolve()
+    for match in _FILE_URI_RE.finditer(reply):
+        cand = _decode_file_uri(match.group(1))
+        if cand is not None and _is_generated_image(cand, resolved_brain):
+            return cand.resolve()
+    direct = [p for p in brain_dir.iterdir() if _is_generated_image(p, resolved_brain)]
+    if direct:
+        return max(direct, key=lambda p: p.stat().st_mtime_ns).resolve()
+    nested = [p for p in brain_dir.rglob("*") if _is_generated_image(p, resolved_brain)]
+    if nested:
+        return max(nested, key=lambda p: p.stat().st_mtime_ns).resolve()
+    return None
 
 
 class AgyBackend:
@@ -137,6 +226,8 @@ class AgyBackend:
         sessions: ChatSessions | None = None,
         persistent_chats: bool = True,
         recover_pending: bool = False,
+        enable_native_tools: bool = True,
+        gemini_home: Path | None = None,
     ) -> None:
         self.name = name
         self.instructions = instructions
@@ -147,6 +238,7 @@ class AgyBackend:
         self.timeout = timeout
         self._command = command
         self._workdir = workdir
+        self._gemini_home = gemini_home or (Path.home() / ".gemini")
         self._proc: subprocess.Popen[str] | None = None
         self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._stderr: deque[str] = deque(maxlen=30)
@@ -159,7 +251,8 @@ class AgyBackend:
         self.sessions = sessions
         self.persistent_chats = persistent_chats
         self.recover_pending = recover_pending
-        self.native_tools_supported = False
+        self.native_tools_supported = enable_native_tools
+        self._mcp: LocalMcpBridge | None = None
         self._loaded: set[str] = set()
         self._observer: Observer | None = None
         self._active_session: str | None = None
@@ -176,6 +269,7 @@ class AgyBackend:
         app_data_dir: str = "baiying-agy",
         model: str = "gemini-4-hydrogen",
         effort: str = "medium",
+        settings_profile: Literal["talk", "image", "life"] = "talk",
         gemini_home: Path | None = None,
         env: dict[str, str] | None = None,
         **kwargs: Any,
@@ -183,7 +277,7 @@ class AgyBackend:
         exe = resolve_agy_command(agy_command)
         clean_dir = validate_app_data_dir(app_data_dir)
         workdir.mkdir(parents=True, exist_ok=True)
-        ensure_lockdown_settings(clean_dir, gemini_home=gemini_home)
+        ensure_lockdown_settings(clean_dir, gemini_home=gemini_home, profile=settings_profile)
         command = [
             exe,
             "acp",
@@ -199,6 +293,7 @@ class AgyBackend:
             model=model,
             effort=effort,
             env=env,
+            gemini_home=gemini_home,
             **kwargs,
         )
 
@@ -209,6 +304,7 @@ class AgyBackend:
             return
         self._loaded.clear()
         self._stderr.clear()
+        self._workdir.mkdir(parents=True, exist_ok=True)
         try:
             self._proc = subprocess.Popen(
                 self._command,
@@ -249,6 +345,9 @@ class AgyBackend:
         self._loaded.clear()
         self._active_session = None
         self._control = None
+        mcp, self._mcp = self._mcp, None
+        if mcp is not None:
+            mcp.close()
         proc, self._proc = self._proc, None
         if proc is None:
             return
@@ -278,10 +377,20 @@ class AgyBackend:
         observer: Observer | None = None,
         control: RunControl | None = None,
     ) -> ChatResult:
-        del max_tokens, tools  # 阶段 1 原生工具由阶段 2 MCP 接入
+        del max_tokens
         with self._lock:
             self.start()
             started = time.perf_counter()
+            has_tools = bool(self.native_tools_supported and tools and tools.specs)
+            active_tools = tools if has_tools else None
+            instructions = self.instructions
+            if active_tools is not None:
+                instructions = instructions.replace(
+                    "不要执行命令，不要读写文件。",
+                    "不要执行命令，也不要自行访问本机。文件与技能操作仅能调用本应用提供的 "
+                    "baiying_ 原生工具，由程序检查权限；"
+                    "回复中不要输出本地文件路径或 markdown 链接。",
+                )
             key = (
                 session_key
                 if self.sessions is not None and self.persistent_chats and json_schema is None
@@ -289,98 +398,122 @@ class AgyBackend:
             )
             policy = hashlib.sha256(
                 (
-                    f"agy\n{self.model}\n{self.effort}\n{self.instructions}\n"
+                    f"agy\n{self.model}\n{self.effort}\n{instructions}\n"
                     f"{self._workdir}\n{self.app_data_dir}\n"
                     + json.dumps(self._command, ensure_ascii=False)
+                    + "\n"
+                    + json.dumps(
+                        active_tools.specs if active_tools is not None else [], sort_keys=True
+                    )
                 ).encode("utf-8")
             ).hexdigest()
+
+            mcp_servers: list[dict[str, Any]] = []
+            if active_tools is not None:
+                if self._mcp is None:
+                    self._mcp = LocalMcpBridge()
+                self._mcp.set_tools(active_tools)
+                mcp_servers = [self._mcp.server_config()]
+            elif self._mcp is not None:
+                self._mcp.set_tools(None)
+
             row = self.sessions.get(key) if key and self.sessions else None
             if row and (row[1] != policy or (row[2] and not self.recover_pending)):
                 self.sessions.retire("policy-change" if row[1] != policy else "uncertain-turn", key)
                 row = None
             session_id = row[0] if row else None
             need_configure = False
-            if session_id and session_id not in self._loaded:
-                try:
-                    self._request(
-                        "session/resume",
-                        {"sessionId": session_id, "cwd": str(self._workdir), "mcpServers": []},
-                    )
-                    need_configure = True
-                except ModelError as e:
-                    if not any(s in str(e).lower() for s in _MISSING_SESSION_HINTS):
-                        raise
-                    assert self.sessions is not None and key is not None
-                    self.sessions.retire("missing-thread", key)
-                    session_id = None
-                    row = None
-            if session_id is None:
-                created = self._request(
-                    "session/new",
-                    {
-                        "cwd": str(self._workdir),
-                        "mcpServers": [],
-                        "_meta": {"antigravity": {"systemPrompt": {"append": self.instructions}}},
-                    },
-                )
-                session_id = created.get("sessionId")
-                if not session_id:
-                    raise ModelError(f"session/new 返回异常：{str(created)[:200]}")
-                if key and self.sessions is not None:
-                    self.sessions.put(key, session_id, policy)
-                need_configure = True
-            if need_configure:
-                self._apply_session_config(session_id)
-            if key:
-                self._loaded.add(session_id)
-
-            selected = messages
-            if key and self.sessions is not None:
-                source = session_messages if row else session_bootstrap
-                selected = [
-                    m
-                    for m in (source if source is not None else messages)
-                    if m.event_id is None or self.sessions.unseen(key, m.event_id)
-                ]
-
-            prompt_blocks: list[dict[str, Any]] = [
-                {"type": "text", "text": render_prompt(selected, json_schema)}
-            ]
-            for m in selected:
-                for path in m.images:
-                    mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
-                    prompt_blocks.append(
-                        {
-                            "type": "image",
-                            "data": base64.b64encode(path.read_bytes()).decode("ascii"),
-                            "mimeType": mime,
-                        }
-                    )
-
-            turn_started = False
-            text = ""
-            usage: dict[str, Any] = {}
             try:
+                if session_id and session_id not in self._loaded:
+                    try:
+                        self._request(
+                            "session/resume",
+                            {
+                                "sessionId": session_id,
+                                "cwd": str(self._workdir),
+                                "mcpServers": mcp_servers,
+                            },
+                        )
+                        need_configure = True
+                    except ModelError as e:
+                        if not any(s in str(e).lower() for s in _MISSING_SESSION_HINTS):
+                            raise
+                        assert self.sessions is not None and key is not None
+                        self.sessions.retire("missing-thread", key)
+                        session_id = None
+                        row = None
+                if session_id is None:
+                    created = self._request(
+                        "session/new",
+                        {
+                            "cwd": str(self._workdir),
+                            "mcpServers": mcp_servers,
+                            "_meta": {"antigravity": {"systemPrompt": {"append": instructions}}},
+                        },
+                    )
+                    session_id = created.get("sessionId")
+                    if not session_id:
+                        raise ModelError(f"session/new 返回异常：{str(created)[:200]}")
+                    if key and self.sessions is not None:
+                        self.sessions.put(key, session_id, policy)
+                    need_configure = True
+                if need_configure:
+                    self._apply_session_config(session_id)
+                if key:
+                    self._loaded.add(session_id)
+
+                selected = messages
                 if key and self.sessions is not None:
-                    self.sessions.pending(key)
-                self._observer = observer
-                self._active_session = session_id
-                self._control = control
-                self._control_sent.clear()
-                self._interrupt_sent = False
-                turn_started = True
-                self._observe("turn/started", {"threadId": session_id, "turn": {}})
-                text, usage = self._prompt_turn(session_id, prompt_blocks)
-            except ModelError:
-                if key and turn_started:
-                    self.close()
-                raise
+                    source = session_messages if row else session_bootstrap
+                    selected = [
+                        m
+                        for m in (source if source is not None else messages)
+                        if m.event_id is None or self.sessions.unseen(key, m.event_id)
+                    ]
+
+                prompt_text = render_prompt(selected, json_schema)
+                if active_tools is not None:
+                    prompt_text += (
+                        "\n\n当前已提供对应的原生工具（baiying_*）。需要技能时优先调用原生工具，"
+                        "不要把调用写成文本标记；arg 是参数或路径，写文件正文放 content，其他 "
+                        "content 填空。屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
+                    )
+                prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+                for m in selected:
+                    prompt_blocks.extend(self._image_blocks(m.images))
+
+                turn_started = False
+                text = ""
+                usage: dict[str, Any] = {}
+                try:
+                    if key and self.sessions is not None:
+                        self.sessions.pending(key)
+                    self._observer = observer
+                    self._active_session = session_id
+                    self._control = control
+                    self._control_sent.clear()
+                    self._interrupt_sent = False
+                    turn_started = True
+                    self._observe("turn/started", {"threadId": session_id, "turn": {}})
+                    text, usage = self._prompt_turn(session_id, prompt_blocks)
+                except ModelError:
+                    if key and turn_started:
+                        self.close()
+                    raise
+                finally:
+                    if (
+                        key is None
+                        and session_id is not None
+                        and self._proc is not None
+                        and self._proc.poll() is None
+                    ):
+                        self._close_session_quietly(session_id)
+                    self._observer = None
+                    self._active_session = None
+                    self._control = None
             finally:
-                if key is None and self._proc is not None and self._proc.poll() is None:
-                    self._close_session_quietly(session_id)
-                self._observer = None
-                self._active_session = None
-                self._control = None
+                if self._mcp is not None:
+                    self._mcp.set_tools(None)
 
             if key and self.sessions is not None:
                 ids = [m.event_id for m in selected if m.event_id]
@@ -397,6 +530,54 @@ class AgyBackend:
                 seconds=time.perf_counter() - started,
                 raw={"session_key": key, "thread_id": session_id} if key else {},
             )
+
+    def generate_image(self, prompt: str, references: Sequence[Path] = ()) -> tuple[Path, str]:
+        """用 AGY `image-generator` 子代理生成图片，拷贝进独立工作目录并返回路径与描述。"""
+        with self._lock:
+            self.start()
+            created = self._request(
+                "session/new",
+                {
+                    "cwd": str(self._workdir),
+                    "mcpServers": [],
+                    "_meta": {"antigravity": {"systemPrompt": {"append": AGY_IMAGE_INSTRUCTIONS}}},
+                },
+            )
+            session_id = created.get("sessionId")
+            if not session_id:
+                raise ModelError(f"session/new 返回异常：{str(created)[:200]}")
+            self._apply_session_config(session_id)
+            prompt_blocks: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": (
+                        "请调用 image-generator 子代理按要求画一张图（只画一张），"
+                        f"生成完成后返回保存的文件路径。画面要求：{prompt}"
+                    ),
+                },
+                *self._image_blocks(references),
+            ]
+            reply = ""
+            try:
+                reply, _ = self._prompt_turn(session_id, prompt_blocks, allow_empty=True)
+                brain_dir = (self._gemini_home / self.app_data_dir / "brain" / session_id).resolve()
+                found = _find_brain_image(brain_dir, reply)
+                if found is None:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.2)
+                        found = _find_brain_image(brain_dir, reply)
+                        if found is not None:
+                            break
+                if found is None:
+                    raise ModelError(f"没有画出来：{reply or '没有生成图片'}"[:300])
+                self._workdir.mkdir(parents=True, exist_ok=True)
+                dest = self._workdir / f"agy-img-{uuid4().hex}{found.suffix.lower()}"
+                shutil.copy2(found, dest)
+                return dest, prompt
+            finally:
+                if self._proc is not None and self._proc.poll() is None:
+                    self._close_session_quietly(session_id)
 
     def note_response(self, result: ChatResult, event_id: str) -> None:
         key, sid = result.raw.get("session_key"), result.raw.get("thread_id")
@@ -438,6 +619,20 @@ class AgyBackend:
 
     # ---- 内部协议处理 ----
 
+    @staticmethod
+    def _image_blocks(paths: Sequence[Path]) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        for path in paths:
+            mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+            blocks.append(
+                {
+                    "type": "image",
+                    "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                    "mimeType": mime,
+                }
+            )
+        return blocks
+
     def _apply_session_config(self, session_id: str) -> None:
         applied = False
         if self.model:
@@ -471,7 +666,11 @@ class AgyBackend:
             log.debug("关闭 AGY 临时会话失败（%s）：%s", session_id, e)
 
     def _prompt_turn(
-        self, session_id: str, prompt_blocks: list[dict[str, Any]]
+        self,
+        session_id: str,
+        prompt_blocks: list[dict[str, Any]],
+        *,
+        allow_empty: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         self._next_id += 1
         request_id = self._next_id
@@ -504,7 +703,7 @@ class AgyBackend:
                         retryable=stop_reason in {"max_tokens", "rate_limited", "error"},
                     )
                 reply = "".join(chunks).strip()
-                if not reply:
+                if not reply and not allow_empty:
                     raise ModelError("AGY 没有返回任何内容", retryable=True)
                 if usage:
                     self._observe(
@@ -565,14 +764,19 @@ class AgyBackend:
         if "id" not in msg or method is None:
             return
         if method == "session/request_permission":
-            opts = (msg.get("params") or {}).get("options") or []
-            reject_opt = next(
-                (o.get("optionId") for o in opts if "reject" in str(o.get("kind", "")).lower()),
+            params = msg.get("params") or {}
+            tc = params.get("toolCall") or {}
+            tc_name = str(tc.get("name") or "")
+            allowed = self._mcp is not None and tc_name in self._mcp.allowed_acp_tool_names()
+            opts = params.get("options") or []
+            want = "allow" if allowed else "reject"
+            opt_id = next(
+                (o.get("optionId") for o in opts if want in str(o.get("kind", "")).lower()),
                 None,
             )
             outcome = (
-                {"outcome": "selected", "optionId": reject_opt}
-                if reject_opt
+                {"outcome": "selected", "optionId": opt_id}
+                if opt_id
                 else {"outcome": "cancelled"}
             )
             self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})

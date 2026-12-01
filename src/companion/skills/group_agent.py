@@ -358,6 +358,8 @@ class GroupAgent(Skill):
     # ---- 执行 ----
 
     def run(self, marker: str, arg: str, ctx: SkillContext) -> SkillResult:
+        if self.sub.provider != "codex":
+            raise SkillError("群聊沙箱不允许使用 AGY 订阅")
         task = arg.strip()
         if not task:
             raise SkillError("没说要做什么")

@@ -17,6 +17,7 @@ from companion.life.activities import (
     ActivityPrep,
     ActivityResult,
     QuotaSession,
+    daily_activity_check,
     quota_check,
 )
 from companion.life.appearance import AppearanceStore
@@ -288,11 +289,14 @@ class Life:
             return None
         if not self.gateway.subscription_available(now):
             return None
-        limits = self._rate_limits(now)
-        if limits is None:
-            return None
         session = QuotaSession.from_json(self.index.get_meta(QUOTA_META))
-        session, why = quota_check(limits, session, cfg, now)
+        if getattr(self.gateway.subscription, "supports_rate_limits", True):
+            limits = self._rate_limits(now)
+            if limits is None:
+                return None
+            session, why = quota_check(limits, session, cfg, now)
+        else:
+            session, why = daily_activity_check(session, cfg, now)
         if session is None:
             log.debug("先不做自主活动：%s", why)
             return None

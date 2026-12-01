@@ -128,9 +128,11 @@ class ModelGateway:
         tools: ToolSet | None = None,
         observer: Observer | None = None,
         control: RunControl | None = None,
+        prefer: Prefer | None = None,
     ) -> ChatResult:
         errors: list[str] = []
-        for name in self._order():
+        active_prefer = prefer or self.prefer
+        for name in self._order(prefer):
             if control and (control.stopped.is_set()
                             or (control.deadline and time.monotonic() > control.deadline)):
                 raise ModelError("任务已停止或达到运行时限，不再发起新的模型调用")
@@ -167,7 +169,7 @@ class ModelGateway:
                 log.warning("%s 调用失败：%s", name, e)
                 if name == "subscription" and e.retryable:
                     self._pause_subscription(now)
-                if not e.retryable and self.prefer == name:
+                if not e.retryable and active_prefer == name:
                     break
                 continue
             if json_schema is not None:
@@ -240,11 +242,12 @@ class ModelGateway:
 
     # ---- 内部 ----
 
-    def _order(self) -> list[str]:
+    def _order(self, prefer: Prefer | None = None) -> list[str]:
         default = ["subscription", "fallback", "local"]
-        if self.prefer == "auto":
+        chosen = prefer or self.prefer
+        if chosen == "auto":
             return default
-        return [self.prefer] + [n for n in default if n != self.prefer]
+        return [chosen] + [n for n in default if n != chosen]
 
     def subscription_available(self, now: datetime | None = None) -> bool:
         """订阅现在能用（已配置、额度没到切换阈值）。"""

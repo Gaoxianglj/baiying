@@ -70,6 +70,7 @@ class SubscriptionConfig(_Section):
     agy_app_data_dir: str = "baiying-agy"  # 相对 ~/.gemini 的隔离目录名，不能为绝对路径
     agy_model: str = "gemini-4-hydrogen"
     agy_effort: Literal["low", "medium", "high", "xhigh"] = "medium"
+    group_chat_backend: Literal["auto", "subscription", "fallback"] = "auto"
     switch_at_used_percent: float = 99.0  # 任一额度窗口用到这个百分比就切到兜底 API
     timeout_seconds: float = 120.0
     persistent_chats: bool = True  # 普通聊天按频道保留线程；辅助模型调用保持隔离
@@ -283,6 +284,7 @@ class ActivityConfig(_Section):
     weekly_max_percent: float = 60.0  # 7 天窗口用到这么多就不做
     min_gap_minutes: float = 20.0  # 两件事之间至少隔多久
     max_per_window: int = 8  # 每个窗口最多做几件（额度读数不准时的保险）
+    daily_max_without_quota: int = 3  # 无 5 小时百分比窗口（如 AGY）时每天最多做几件
     explore: bool = True  # 联网查感兴趣的东西、收集趣事
     write: bool = True  # 写短诗、随笔（总开关）
     draw: bool = True  # 画画

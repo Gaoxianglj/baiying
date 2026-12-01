@@ -108,6 +108,20 @@ def quota_check(
     return QuotaSession(key, five.used_percent), ""
 
 
+def daily_activity_check(
+    session: QuotaSession | None, cfg: ActivityConfig, now: datetime
+) -> tuple[QuotaSession | None, str]:
+    """无 5 小时百分比窗口（如 AGY）时，按每日次数上限触发自主活动。"""
+    if cfg.daily_max_without_quota <= 0:
+        return None, "无窗口模式下已关闭自主活动"
+    key = f"day:{now.astimezone().date().isoformat()}"
+    if session is not None and session.window == key:
+        if session.count >= cfg.daily_max_without_quota:
+            return None, f"今天已经做了 {session.count} 件自主活动"
+        return session, ""
+    return QuotaSession(key, 0.0), ""
+
+
 # ---- 做事 ----
 
 

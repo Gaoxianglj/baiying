@@ -10,6 +10,7 @@ from companion.life.appearance import AppearanceStore
 from companion.media import MediaStore
 from companion.memory.events import EventLog
 from companion.memory.people import PeopleRegistry
+from companion.models.agy_backend import AGY_IMAGE_INSTRUCTIONS, AgyBackend
 from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
 from companion.models.factory import build_gateway
 from companion.models.gateway import ModelGateway
@@ -42,18 +43,35 @@ def build_skills(
 ) -> list[Skill]:
     sub = config.models.subscription
     painter = None
-    if gateway.subscription is not None and sub.provider == "codex":
+    if gateway.subscription is not None:
+        if sub.provider == "agy":
 
-        def painter() -> ImagePainter:  # 第一次画图时才启动单独的 Codex 进程
-            return CodexAppServerBackend.from_codex(
-                sub.codex_command,
-                config.data_dir / "codex-image",
-                codex_home=sub.codex_home,
-                overrides=talk_only_overrides(image=True),
-                model=sub.model,
-                effort="low",
-                timeout=config.skills.image.timeout_seconds,
-            )
+            def painter() -> ImagePainter:  # 第一次画图时才启动单独的 AGY 进程
+                return AgyBackend.from_agy(
+                    sub.agy_command,
+                    config.data_dir / "agy-image",
+                    app_data_dir=f"{sub.agy_app_data_dir}-image",
+                    model=sub.agy_model,
+                    effort="low",
+                    timeout=config.skills.image.timeout_seconds,
+                    instructions=AGY_IMAGE_INSTRUCTIONS,
+                    settings_profile="image",
+                    persistent_chats=False,
+                    enable_native_tools=False,
+                )
+
+        else:
+
+            def painter() -> ImagePainter:  # 第一次画图时才启动单独的 Codex 进程
+                return CodexAppServerBackend.from_codex(
+                    sub.codex_command,
+                    config.data_dir / "codex-image",
+                    codex_home=sub.codex_home,
+                    overrides=talk_only_overrides(image=True),
+                    model=sub.model,
+                    effort="low",
+                    timeout=config.skills.image.timeout_seconds,
+                )
 
     def deny() -> list[Path]:  # 读文件的黑名单和助手的一样，每次现算（配置和路径都可能变）
         extra = [Path(p) for p in config.skills.agent.extra_deny]

@@ -2,7 +2,7 @@
 
 > 创建日期：2026-12-01  
 > 开发分支：`feat/agy-backend`（基线提交 `05b1cc8`，已与 `main` 同步，含词库、读书记录与睡眠补记机制；本次升级完成前 `main` 保持不动）  
-> 当前阶段：**阶段 1（`AGY-02`～`AGY-05`）已完成并推送至 `feat/agy-backend`，待进入阶段 2（`AGY-06` 本地受控 MCP 技能桥接）**  
+> 当前阶段：**阶段 2（`AGY-06`～`AGY-09`）已完成并推送至 `feat/agy-backend`，待进入阶段 3（`AGY-10`～`AGY-12` 实机人设/群聊验证与合入 `main`）**  
 > 一句话目标：在保留 Codex 完整兼容与全部本地记忆、四层人格、QQ/跑团/文件能力不动的前提下，新增官方 AGY harness（`agy acp` / headless）作为可切换订阅底座，支持配置级平滑切换与回退。
 
 ---
@@ -12,13 +12,14 @@
 - **当前仓库状态**：
   - 当前所在分支：`feat/agy-backend`（`main` 仍停留在基线 `05b1cc8`）。
   - 阶段 1 交付已完成并验证：`SubscriptionBackend` 抽象、[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py)（`agy acp`）、工厂路由、TRPG 适配、控制台设置、防泄密黑名单及 `GroupAgent` 硬门禁已全部落地。
+  - 阶段 2 交付已完成并验证：[agy_mcp.py](file:///e:/04AI/Agent/src/companion/models/agy_mcp.py) 本地受控 MCP 桥接、AGY 生图（`image` 档位）与自主活动（`life` 档位 + 无额度读数时按日限次触发）、后台任务 `compact_session()` 优雅降级、群聊渠道分流开关与 `GroupAgent` 运行时硬门禁已全部落地。
 - **本机前置状态（2026-12-01 已核实）**：
   - `agy` 路径：`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe`（原生 `.exe`，版本 `1.5.9`，不在 `PATH` 中，[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py) 已内置自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）。
   - 登录与套餐：已完成个人账号登录（`Google AI Pro` / `g1-pro-tier`），主人已确认关闭 Interactions 账号级遥测开关。
   - 系统版本：Windows 11 26H2（Build `26300`），满足 ≥24H2 原生沙箱前提。
 - **下一次新对话该做什么**：
-  1. 进入阶段 2，从清单 **`AGY-06`** 开始将 [native.py](file:///e:/04AI/Agent/src/companion/skills/native.py) 封装为受控本地 MCP Server 接入 `agy acp`。
-  2. 随后推进 `AGY-07`（`AgyImagePainter` 生图与 `AgyLifeBackend` 自主活动）、`AGY-08`（后台任务控制降级）与 `AGY-09`（群沙箱硬门禁与渠道路由完善）。
+  1. 进入阶段 3（`AGY-10`～`AGY-12`）：按需评估 `AGY-10` 主人电脑助手 / `AGY-11` 双订阅互备（均为可选），并在账户生图配额重置后补充验证一次真实 `【画图】` 实机调用。
+  2. 完成日常人设/群聊实机验收与 `README.md` 配置说明更新（`AGY-12`），全量回归确认后将 `feat/agy-backend` 合并回 `main`。
 
 ---
 
@@ -124,15 +125,15 @@
 
 ### 阶段 2：完全体能力补齐
 
-- [ ] **AGY-06｜受控本地 MCP Server 桥接 `NativeSkills`**
-  - 将 [native.py](file:///e:/04AI/Agent/src/companion/skills/native.py) 封装为仅向当前受控 `agy acp` 会话暴露的轻量本地 MCP Server，保持频道级工具声明恒定、调用时逐次校验发言人权限/熟络度与停止状态、支持图片回传与 `call_id` 幂等，完成后开启原生工具调用。
-- [ ] **AGY-07｜补齐画画（`ImageGen`）与自主活动（`ActivityRunner`）**
-  - 在 `agy_backend.py` 与 [builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py) 中实现 `AgyImagePainter`（支持【画】【画动图】及设定图参考，若生图参考图或配额存在限制则降级提示）。
-  - 在 [companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py) 与 [activities.py](file:///e:/04AI/Agent/src/companion/life/activities.py) 中实现 `AgyLifeBackend` 与“按日次数 + 最小间隔 + 主通道健康”触发器。
-- [ ] **AGY-08｜后台任务控制降级与长任务测试**
-  - 适配 [task_worker.py](file:///e:/04AI/Agent/src/companion/skills/task_worker.py)：取消对接 `session/cancel`；若 AGY 不支持运行中 `steer` 或手动 `compact`，优雅降级为轮次间追加投递与基于检查点重建会话。
-- [ ] **AGY-09｜群聊沙箱硬门禁与渠道路由预留**
-  - 在 [group_agent.py](file:///e:/04AI/Agent/src/companion/skills/group_agent.py) 中硬性禁止使用 AGY 订阅，并补单测断言；在网关/配置层保留按频道分流开关以便后续随时拆分群聊通道。
+- [x] **AGY-06｜受控本地 MCP Server 桥接 `NativeSkills`**
+  - 将 [native.py](file:///e:/04AI/Agent/src/companion/skills/native.py) 封装为仅向当前受控 `agy acp` 会话暴露的轻量本地 MCP Server（[agy_mcp.py](file:///e:/04AI/Agent/src/companion/models/agy_mcp.py) `LocalMcpBridge`），保持频道级工具声明恒定、调用时逐次校验发言人权限/熟络度与停止状态、支持图片回传与 `call_id` 幂等，并允许受控 `mcp_baiying_*` 权限通过。
+- [x] **AGY-07｜补齐画画（`ImageGen`）与自主活动（`ActivityRunner`）**
+  - 在 [agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py) 与 [builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py) 中实现 `image` 档位与 `AgyBackend.generate_image()`（调用 `image-generator` 并将 `brain/<session_id>/` 内产物安全复制到工作区；拒绝脑外路径，配额/失败转 `ModelError`）。
+  - 在 [companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py)、[activities.py](file:///e:/04AI/Agent/src/companion/life/activities.py) 与 [core.py](file:///e:/04AI/Agent/src/companion/life/core.py) 中接入 `life` 档位与无额度接口时的按日限次触发（`daily_activity_check()` + `daily_max_without_quota`）。
+- [x] **AGY-08｜后台任务控制降级与长任务测试**
+  - 适配 [task_worker.py](file:///e:/04AI/Agent/src/companion/skills/task_worker.py)：取消对接 `session/cancel`；`compact_session()` 返回 `False` 时输出清晰提示并保留原上下文继续执行，中立化超时/错误回退文案，配合轮次间追加输入与检查点恢复。
+- [x] **AGY-09｜群聊沙箱硬门禁与渠道路由预留**
+  - 在 [group_agent.py](file:///e:/04AI/Agent/src/companion/skills/group_agent.py) 中增加运行时硬门禁禁止非 Codex 订阅进入群沙箱；在 [config.py](file:///e:/04AI/Agent/src/companion/config.py)、[gateway.py](file:///e:/04AI/Agent/src/companion/models/gateway.py)、[companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py) 与 [settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py) 中落盘 `group_chat_backend` 分流开关。
 
 ### 阶段 3（可选）：高阶扩展与收尾合并
 
@@ -149,7 +150,7 @@
 
 如果以后另开新对话继续推进，可直接复制下面这段话发给新对话：
 
-> 请先阅读 `docs/agy-integration-plan.md`（阶段 0～1 已完成并推送在 `feat/agy-backend`），请从 `AGY-06` 开始按计划推进阶段 2（本地受控 MCP Server 桥接 `NativeSkills`、生图与自主活动适配、后台任务控制降级）。
+> 请先阅读 `docs/agy-integration-plan.md`（阶段 0～2 已完成并推送在 `feat/agy-backend`），请按计划推进阶段 3（`AGY-10`～`AGY-12`：按需评估可选能力、补充配额恢复后的实机画图验证、完成日常人设/群聊验收与配置文档更新后合并回 `main`）。
 
 ---
 
@@ -184,3 +185,22 @@
   - 全量 `pytest -q`（沙箱外执行，因沙箱限制读取 `.config\gh`、`Program Files` 与本地 WebSocket 端口绑定）：**958 passed, 24 skipped**；首次运行中 `test_tasks.py::test_qq_task_status_is_direct_and_completion_targets_original_group` 因 15ms `asyncio.sleep` 定时器边界偶发抖动失败，单独重跑 `pytest tests/test_tasks.py -q` **12 passed**。
   - 真实隔离 `AgyBackend` 端到端冒烟：第 1 轮自然拒绝读取金丝雀文件（7.97s，`leaked=False`）、第 2 轮跨进程 `session/resume` 准确回忆红豆糕约定、`ModelGateway.chat_json()` 3.33s 返回严格 JSON、多模态看图 3.90s 准确识别颜色与形状（已清理临时目录 `~/.gemini/baiying-agy-smoke`）。
   - 真实历史聊天 5 轮重放（`scripts/replay.py --provider agy --backend subscription --limit 5`，输出至 `data/replay/20261201-185947.md`）：私聊语气温柔自然贴合白璎人设、不显生硬、群聊正确触发`（不回复）`且无任何动作标记泄漏或技术助手腔。
+
+---
+
+## 十、阶段 2 实施与验收记录（2026-12-01）
+
+- **核心交付文件**：
+  - [agy_mcp.py](file:///e:/04AI/Agent/src/companion/models/agy_mcp.py)：`LocalMcpBridge` 本地回环 HTTP MCP Server（随机 Bearer 鉴权、`tools/list`、`tools/call` 文本与图片多模态转换），在 `agy_backend.py` 中接入 `mcpServers`、工具表哈希入 `policy` 及仅放行当前 `mcp_baiying_*` 工具的权限过滤。
+  - [agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py) 与 [builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py)：`SETTINGS_PROFILES`（`talk` / `image` / `life`）与 `AgyBackend.generate_image()`（`image-generator` 产出限制仅允许从 `brain/<session_id>/` 复制到工作区）；`provider == "agy"` 时画师技能接入 `AGY` `image` 档位。
+  - [companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py)、[activities.py](file:///e:/04AI/Agent/src/companion/life/activities.py)、[core.py](file:///e:/04AI/Agent/src/companion/life/core.py)、[config.py](file:///e:/04AI/Agent/src/companion/config.py) 与 [settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py)：自主活动接入 `life` 档位；无 `supports_rate_limits` 后端改用 `daily_activity_check()` + `daily_max_without_quota`（默认 3 次/日）；新增 `group_chat_backend`（`auto` / `subscription` / `fallback`）与 `ModelGateway.chat(..., prefer=...)` 分流。
+  - [task_worker.py](file:///e:/04AI/Agent/src/companion/skills/task_worker.py) 与 [group_agent.py](file:///e:/04AI/Agent/src/companion/skills/group_agent.py)：后台任务 `compact_session()` 返回 `False` 时保留上下文继续并写入提示、报错回退文案去 Codex 化；`GroupAgent.run()` 新增运行时硬门禁拒绝非 Codex 订阅。
+  - [fake_agy_acp.py](file:///e:/04AI/Agent/tests/fake_agy_acp.py) 与 [test_agy_phase2.py](file:///e:/04AI/Agent/tests/test_agy_phase2.py)：覆盖 MCP 鉴权/多模态回传、`generate_image` 安全复制与越界拦截、自主活动日限次、`task_worker` 检查点/压缩降级、群聊门禁与渠道分流单测。
+- **验证结果**：
+  - `ruff check .`：全部通过（0 错误）。
+  - `pytest tests/test_agy_backend.py tests/test_agy_phase2.py -q`：**20 passed**（13.48s）。
+  - 全量 `pytest -q`（沙箱外运行）：**964 passed, 24 skipped**；同批次高负载下 `test_agy_cancel_via_run_control` 与 `test_qq_task_status_is_direct_and_completion_targets_original_group` 两项时间边界用例偶发超时，随后独立复跑 `tests/test_agy_backend.py`（**13 passed**）与 `tests/test_tasks.py`（**12 passed**）均全部通过。
+  - **真实 `agy.exe` 阶段 2 端到端检查**：
+    - `AGY-06` 原生 MCP 技能（`Dice` `1d20`）：✅ **通过**。真实 `agy.exe` 经 `LocalMcpBridge` 实际调用了 `baiying_*` 真实骰子工具（`1d20 = 5`）并在回复中准确报出结果 `'掷好了，这次 1d20 的结果是 5。'`。
+    - `AGY-07` 真实 `AgyBackend.generate_image()`：⚠️ **遇到上游配额限制（代码路径已验证）**。真实 `agy.exe` 按 `image` 档位成功拉起 `image-generator` 子代理，因账户生图配额当下触发 `ResourceExhausted / HTTP 429`（提示约 3h44m34s 后重置），`generate_image()` 按预期捕获并转换为可读 `ModelError` 抛出；前期已验证真实 `agy.exe` `image-generator` 可在 `brain/<session_id>/` 落盘 `.jpg`，且阶段 2 单测完整覆盖了路径校验与复制逻辑。建议在阶段 3（`AGY-10`～`AGY-12`）配额恢复后补充一次实机 `【画图】` 验收。
+  - 已清理临时隔离测试目录 `~/.gemini/baiying-agy-p2e2e*`。

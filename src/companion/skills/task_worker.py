@@ -178,11 +178,11 @@ def run_background(
                 try:
                     compacted = gateway.compact_session(key, observe)
                     book.checkpoint(task_id, compact_requested=False, compacted=compacted)
+                    if not compacted:
+                        book.progress(task_id, "当前后端不支持主动压缩，已保留原上下文继续")
                 except ModelError:
                     book.checkpoint(task_id, compact_requested=False, compacted=False)
-                    book.progress(
-                        task_id, "主动压缩暂未成功，保留原上下文继续；自动压缩由 Codex 管理"
-                    )
+                    book.progress(task_id, "主动压缩暂未成功，保留原上下文继续")
             book.progress(task_id, "正在生成下一步操作")
             step_footer = ChatMessage(
                 "system",
