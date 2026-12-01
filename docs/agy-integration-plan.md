@@ -55,7 +55,7 @@
 | **AD-07** | **配额检测与自主活动双模式** | AGY 没有 Codex 的 `account/rateLimits/read` 5h/7d 百分比 JSON-RPC 时，网关支持“被动 429 / quota 错误冷却 + 自动切兜底”；[activities.py](file:///e:/04AI/Agent/src/companion/life/activities.py) 与 [life/core.py](file:///e:/04AI/Agent/src/companion/life/core.py) 在保留 Codex 5h 窗口收尾模式的同时，新增不依赖窗口百分比的“每日次数上限 + 最小间隔 + 主通道健康”触发模式。 |
 | **AD-08** | **目录隔离与黑名单扩充** | 白璎的 AGY 子进程必须与主人日常开发用的 Antigravity/AGY 配置、MCP、插件、会话彻底隔离；同步更新 [agent.py](file:///e:/04AI/Agent/src/companion/skills/agent.py) 的 `default_deny()`，将 `~/.gemini`、`%APPDATA%\Antigravity`、`%LOCALAPPDATA%\Antigravity` 加入黑名单，防止助手读取主人登录态或历史工作记忆。 |
 | **AD-09** | **默认模型、思考强度与人设验收标准** | AGY 底座默认使用 **Gemini 4 Hydrogen（`gemini-4-hydrogen`）**，默认思考强度为 **中等（`medium`）**，并在本机控制台「设置」中开放模型与思考强度档位可调。切换核心动因之一是改善近期 GPT 模型回复略显生硬的问题；重放验收标准以**自然贴合白璎四层人格、熟络度分寸与末尾动作标记正确性**为准，**不强行向 GPT 历史回复对齐**。 |
-| **AD-10** | **联网检索与读网页策略** | 实测 `agy` 内置网页搜索（`kind: "search"`）可直接在 AGY 订阅额度内运行并返回真实结果与参考网址（耗时 ~12.6s）；但 `agy` **没有远端 URL 抓取工具**，读网页会尝试调本机 `run_command`（`Invoke-WebRequest`），存在本机/内网 SSRF 与 [search.py](file:///e:/04AI/Agent/src/companion/skills/search.py) `touched_local` 外泄防线风险。因此：<br>1）`【搜索：关键词】` 后续支持配置 `skills.search.provider = "deepseek" \| "agy" \| "auto"`（若走 AGY，必须通过 `WebSearch` 在**只开搜索、禁文件与命令**的隔离临时会话中执行，不能在主聊天直接解封工具）；<br>2）`【打开：网址】` **禁止**交给 AGY 跑本机命令抓取，保留 DeepSeek `/v1/tools/fetch`（或后续改用带内网 IP 过滤的受控 Python 抓取器）；<br>3）后台自动查梗 `lexicon_learn`（单次 \$0.00075、1～2s 结构化返回）继续优先使用 DeepSeek Search，不占主订阅额度。 |
+| **AD-10** | **联网检索与读网页策略** | **最终拍板：现阶段联网检索（`【搜索】`、`【打开】` 及后台 `lexicon_learn` 自动查梗）全部继续走 DeepSeek Search / Fetch API，不做改动。**<br>实测依据：DeepSeek 单次 \$0.00075、1～2s 返回结构化摘要且在云端抓网页，无本机 SSRF 风险并保留 [search.py](file:///e:/04AI/Agent/src/companion/skills/search.py) 的 `touched_local` 防外泄护栏；而 `agy` 无远端网页抓取工具（读 URL 会调本机 `run_command`），且单次搜索约 12.6s、占主订阅额度。后续若仅需把 `【搜索】` 迁至订阅，再按隔离临时会话方案增量评估。 |
 
 ---
 
@@ -102,7 +102,7 @@
 
 - [ ] **AGY-00｜本机环境与合规设置准备**
   - [x] 安装 `agy` CLI 并完成个人账号登录；确认本机 Windows 版本（`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe` v1.5.9，Win11 26H2 Build 26300）。
-  - [ ] 主人确认已在 Antigravity 设置中关闭 Interactions 用于训练/改进的遥测开关（另子进程启动时也会显式附加 `--disable-telemetry`）。
+  - [ ] 主人确认已关闭 Interactions 用于训练/改进的账号级遥测开关（官方 CLI 文档说明 `/config` 中的 `Enable Telemetry` 绑定保存在 Google 账号上而非本地 `settings.json`，在桌面端或 `agy` CLI `/config` 任选一处关闭即可；另子进程启动时也会显式附加 `--disable-telemetry`）。
 - [x] **AGY-01｜独立探针脚本实测关键能力边界**（详见第八节实测记录）
   - 已完成 ACP 握手与跨进程续聊、相对路径 `--app-data-dir` 隔离、官方 `permissions.deny` 全量封锁、`-p=<prompt>` 无头 `--json-schema`、多模态图片输入、内置联网搜索、本机命令抓网页风险、`image-generator` 异步子代理行为及并发调用实测。
   - 待阶段 1/2 顺带补测项：`session/cancel` 中断回执、429 限流/未登录错误 JSON 报文、`image-generator` 多回合/多参考图最终落盘提取方式。
