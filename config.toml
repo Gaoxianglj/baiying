@@ -9,10 +9,18 @@ data_dir = "data"
 name = "白璎"
 
 [models.subscription]
-# GPT 订阅，经 Codex app-server 调用
+# 订阅主通道：支持 "codex"（GPT/Codex app-server）或 "agy"（Antigravity 官方 CLI ACP）
 enabled = true
+provider = "codex"
+# 备用订阅（互备）："none" | "codex" | "agy"；主订阅触限后先切备用订阅再切 DeepSeek 兜底
+backup_provider = "none"
 codex_command = "codex"
 # codex_home 可在 config.local.toml 中设为独立 Codex 目录的绝对路径。
+# agy_command = "agy"            # Windows 自动探测 %LOCALAPPDATA%\agy\bin\agy.exe
+# agy_app_data_dir = "baiying-agy"  # 相对 ~/.gemini 的隔离目录名，不污染日常配置
+# agy_model = "gemini-4-hydrogen"
+# agy_effort = "medium"          # low | medium | high | xhigh
+# group_chat_backend = "auto"    # auto | subscription | fallback（可随时将群聊切到兜底 API）
 persistent_chats = true
 native_tools = true
 
@@ -21,3 +29,8 @@ native_tools = true
 base_url = "https://api.deepseek.com"
 # model = ""  # 以 DeepSeek 文档当前列出的模型名为准，可写在 config.local.toml 或 .env
 monthly_budget_usd = 20
+
+[skills.image]
+# 绘图优先走 Codex，AGY 留作备用（触限或失败时自动切换）；也可在控制台调整
+provider = "codex"
+backup_provider = "agy"

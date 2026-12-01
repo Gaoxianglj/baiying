@@ -17,6 +17,7 @@ from companion.life.activities import (
     ActivityPrep,
     ActivityResult,
     QuotaSession,
+    daily_activity_check,
     quota_check,
 )
 from companion.life.appearance import AppearanceStore
@@ -286,13 +287,17 @@ class Life:
         # 额度读数缓存 5 分钟，先看它，免得每分钟都去问订阅。
         if self.gateway.prefer not in ("auto", "subscription"):
             return None
-        if not self.gateway.subscription_available(now):
-            return None
-        limits = self._rate_limits(now)
-        if limits is None:
+        active_sub = self.gateway.active_subscription(now)
+        if active_sub is None:
             return None
         session = QuotaSession.from_json(self.index.get_meta(QUOTA_META))
-        session, why = quota_check(limits, session, cfg, now)
+        if getattr(active_sub, "supports_rate_limits", True):
+            limits = self._rate_limits(now)
+            if limits is None:
+                return None
+            session, why = quota_check(limits, session, cfg, now)
+        else:
+            session, why = daily_activity_check(session, cfg, now)
         if session is None:
             log.debug("先不做自主活动：%s", why)
             return None
@@ -348,7 +353,7 @@ class Life:
     def _rate_limits(self, now: datetime) -> RateLimits | None:
         if self._limits is not None and now - self._limits[0] < LIMITS_MAX_AGE:
             return self._limits[1]
-        sub = self.gateway.subscription
+        sub = self.gateway.active_subscription(now)
         if sub is None:
             return None
         try:

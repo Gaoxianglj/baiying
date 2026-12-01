@@ -58,13 +58,20 @@ class PersonaConfig(_Section):
 
 
 class SubscriptionConfig(_Section):
-    """GPT 订阅，经 Codex app-server 调用。"""
+    """订阅主通道：支持 Codex app-server（GPT 订阅）或官方 AGY ACP（Antigravity 订阅）。"""
 
     enabled: bool = True
+    provider: Literal["codex", "agy"] = "codex"
+    backup_provider: Literal["none", "codex", "agy"] = "none"  # 主订阅触限时自动接力的备用订阅
     codex_command: str = "codex"
     codex_home: Path | None = None  # 独立保存 Codex 登录与会话，不混入桌面端
     model: str | None = None  # None 表示用 Codex 的默认模型；可选值见 app-server 的 model/list
     effort: str = "low"  # 聊天要快，推理强度调低
+    agy_command: str = "agy"  # Windows 下自动探测 %LOCALAPPDATA%\agy\bin\agy.exe
+    agy_app_data_dir: str = "baiying-agy"  # 相对 ~/.gemini 的隔离目录名，不能为绝对路径
+    agy_model: str = "gemini-4-hydrogen"
+    agy_effort: Literal["low", "medium", "high", "xhigh"] = "medium"
+    group_chat_backend: Literal["auto", "subscription", "fallback"] = "auto"
     switch_at_used_percent: float = 99.0  # 任一额度窗口用到这个百分比就切到兜底 API
     timeout_seconds: float = 120.0
     persistent_chats: bool = True  # 普通聊天按频道保留线程；辅助模型调用保持隔离
@@ -76,6 +83,19 @@ class SubscriptionConfig(_Section):
         if value is not None and not value.is_absolute():
             raise ValueError("codex_home 必须为绝对路径")
         return value
+
+    @field_validator("agy_app_data_dir")
+    @classmethod
+    def relative_agy_app_data_dir(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean or clean in {".", ".."}:
+            raise ValueError("agy_app_data_dir 不能为空或当前/上级目录")
+        p = Path(clean)
+        if p.is_absolute() or ":" in clean or clean.startswith(("/", "\\")) or ".." in p.parts:
+            raise ValueError(
+                "agy_app_data_dir 必须是相对于 ~/.gemini 的安全子目录名，不能是绝对路径"
+            )
+        return clean
 
 
 class FallbackConfig(_Section):
@@ -265,6 +285,7 @@ class ActivityConfig(_Section):
     weekly_max_percent: float = 60.0  # 7 天窗口用到这么多就不做
     min_gap_minutes: float = 20.0  # 两件事之间至少隔多久
     max_per_window: int = 8  # 每个窗口最多做几件（额度读数不准时的保险）
+    daily_max_without_quota: int = 3  # 无 5 小时百分比窗口（如 AGY）时每天最多做几件
     explore: bool = True  # 联网查感兴趣的东西、收集趣事
     write: bool = True  # 写短诗、随笔（总开关）
     draw: bool = True  # 画画
@@ -297,9 +318,11 @@ class SearchSkillConfig(_Section):
 
 
 class ImageSkillConfig(_Section):
-    """生图：Codex 内置生图（只用 GPT 订阅；额度用尽时暂停）。私聊不限，群聊共享限额。"""
+    """生图：默认优先 Codex 内置生图，AGY 留作备用（两者均失败时暂停）。私聊不限，群聊共享限额。"""
 
     enabled: bool = True
+    provider: Literal["codex", "agy", "auto"] = "codex"  # 优先画图引擎；auto = 跟随主聊天底座
+    backup_provider: Literal["none", "codex", "agy"] = "agy"  # 主画图引擎触限或失败时的备用引擎
     group_limit: int = 5  # 所有群加起来，每个窗口最多画几张
     group_window_minutes: float = 20.0
     timeout_seconds: float = 600.0  # 实测偶尔要近 4 分钟（2026-10-26），原来的 300 秒太紧
@@ -316,6 +339,9 @@ class AgentSkillConfig(_Section):
     """
 
     enabled: bool = True
+    # 独立于主聊天底座的电脑助手引擎；2026-12-01 Win11 26H2 实测 agy acp --sandbox 子进程命令报
+    # STATUS_DLL_INIT_FAILED(-1073741502) 且不支持自定义 OS 级黑名单，故当前锁定为 codex。
+    engine: Literal["codex"] = "codex"
     workspace: Path = Path("data/workspace")  # 相对于项目根目录
     extra_deny: list[str] = []  # 额外的黑名单路径（绝对路径，或相对于项目根目录）
     effort: str = "medium"

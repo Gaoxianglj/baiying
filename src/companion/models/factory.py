@@ -6,36 +6,96 @@ import sqlite3
 from pathlib import Path
 
 from companion.config import Config
+from companion.models.agy_backend import AgyBackend
 from companion.models.codex_app_server import CodexAppServerBackend
-from companion.models.gateway import ModelGateway, PricedBackend
+from companion.models.gateway import ModelGateway, PricedBackend, SubscriptionBackend
 from companion.models.openai_compat import ModelError, OpenAICompatClient
 from companion.models.sessions import ChatSessions
 from companion.models.usage import UsageLedger
 
 
+def _build_subscription_backend(
+    config: Config,
+    provider: str,
+    *,
+    name: str,
+    sessions: ChatSessions | None,
+    task_mode: bool,
+) -> SubscriptionBackend:
+    sub_cfg = config.models.subscription
+    if provider == "agy":
+        return AgyBackend.from_agy(
+            sub_cfg.agy_command,
+            config.data_dir / "agy",
+            app_data_dir=sub_cfg.agy_app_data_dir,
+            model=sub_cfg.agy_model,
+            effort=sub_cfg.agy_effort,
+            timeout=sub_cfg.timeout_seconds,
+            name=name,
+            sessions=sessions,
+            persistent_chats=sub_cfg.persistent_chats or task_mode,
+            recover_pending=task_mode,
+        )
+    return CodexAppServerBackend.from_codex(
+        sub_cfg.codex_command,
+        config.data_dir / "codex",
+        codex_home=sub_cfg.codex_home,
+        model=sub_cfg.model,
+        effort=sub_cfg.effort,
+        timeout=sub_cfg.timeout_seconds,
+        name=name,
+        sessions=sessions,
+        persistent_chats=sub_cfg.persistent_chats or task_mode,
+        recover_pending=task_mode,
+    )
+
+
 def build_gateway(config: Config, *, task_mode: bool = False,
                   session_store: Path | None = None) -> ModelGateway:
     sub_cfg = config.models.subscription
-    subscription: CodexAppServerBackend | None = None
+    subscription: SubscriptionBackend | None = None
     subscription_error: str | None = None
+    backup_subscription: SubscriptionBackend | None = None
+    backup_subscription_error: str | None = None
     if not sub_cfg.enabled:
         subscription_error = "配置中已关闭"
     else:
+        sessions: ChatSessions | None = None
         try:
-            subscription = CodexAppServerBackend.from_codex(
-                sub_cfg.codex_command,
-                config.data_dir / "codex",
-                codex_home=sub_cfg.codex_home,
-                model=sub_cfg.model,
-                effort=sub_cfg.effort,
-                timeout=sub_cfg.timeout_seconds,
-                sessions=ChatSessions(session_store or config.data_dir / "run" / (
-                    "task-sessions.sqlite" if task_mode else "chat-sessions.sqlite")),
-                persistent_chats=sub_cfg.persistent_chats or task_mode,
-                recover_pending=task_mode,
+            sessions = ChatSessions(
+                session_store
+                or config.data_dir / "run" / (
+                    "task-sessions.sqlite" if task_mode else "chat-sessions.sqlite"
+                )
             )
-        except (ModelError, sqlite3.Error) as e:
+        except sqlite3.Error as e:
             subscription_error = str(e)
+        else:
+            try:
+                subscription = _build_subscription_backend(
+                    config,
+                    sub_cfg.provider,
+                    name="subscription",
+                    sessions=sessions,
+                    task_mode=task_mode,
+                )
+            except ModelError as e:
+                subscription_error = str(e)
+
+            if sub_cfg.backup_provider not in ("none", sub_cfg.provider):
+                try:
+                    backup_subscription = _build_subscription_backend(
+                        config,
+                        sub_cfg.backup_provider,
+                        name="backup_subscription",
+                        sessions=sessions,
+                        task_mode=task_mode,
+                    )
+                except ModelError as e:
+                    backup_subscription_error = str(e)
+
+            if subscription is None and backup_subscription is None:
+                sessions.close()
 
     fb = config.models.fallback
     fallback = None
@@ -68,6 +128,8 @@ def build_gateway(config: Config, *, task_mode: bool = False,
     return ModelGateway(
         subscription=subscription,
         subscription_error=subscription_error,
+        backup_subscription=backup_subscription,
+        backup_subscription_error=backup_subscription_error,
         switch_at_used_percent=sub_cfg.switch_at_used_percent,
         fallback=fallback,
         local=local,

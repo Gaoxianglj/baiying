@@ -177,7 +177,10 @@ def test_qq_task_status_is_direct_and_completion_targets_original_group(bot):
 
     async def notify():
         task = asyncio.create_task(bot._task_notification_loop(0.001))
-        await asyncio.sleep(0.015)
+        for _ in range(50):
+            if book.get(task_id, GROUP)["notified"]:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 

@@ -497,13 +497,15 @@ class Host:
                 ChatMessage("user", dynamic),
             ]
         )
+        sub_cfg = self.c.config.models.subscription
         request = dump(
             {
                 "campaign": campaign["id"],
                 "payload": content,
                 "policy": POLICY,
                 "grant": grant["id"],
-                "model": self.c.config.models.subscription.model,
+                "provider": sub_cfg.provider,
+                "model": sub_cfg.agy_model if sub_cfg.provider == "agy" else sub_cfg.model,
             }
         )
         raw = self.planner.generate(campaign["id"], messages, request, "trpg_kp", scope=grant["id"])

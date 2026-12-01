@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from companion.config import Config
@@ -10,10 +12,11 @@ from companion.life.appearance import AppearanceStore
 from companion.media import MediaStore
 from companion.memory.events import EventLog
 from companion.memory.people import PeopleRegistry
+from companion.models.agy_backend import AGY_IMAGE_INSTRUCTIONS, AgyBackend
 from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
 from companion.models.factory import build_gateway
 from companion.models.gateway import ModelGateway
-from companion.models.openai_compat import ChatMessage
+from companion.models.openai_compat import ChatMessage, ModelError
 from companion.skills.access import FileAccess
 from companion.skills.agent import CodexAgent, default_deny
 from companion.skills.base import Skill
@@ -29,6 +32,50 @@ from companion.skills.reader import ExportText, FindFile, ReadFile
 from companion.skills.reminder import ReminderBook, Reminders
 from companion.skills.search import WebSearch
 
+log = logging.getLogger(__name__)
+
+
+class _FallbackPainter:
+    """支持主/备画师自动接力的画图代理（默认优先 Codex，AGY 留作备用）。"""
+
+    def __init__(
+        self,
+        providers: Callable[[], list[str]],
+        factory: Callable[[str], ImagePainter],
+        quota_for: Callable[[str], bool],
+    ) -> None:
+        self._providers = providers
+        self._factory = factory
+        self._quota_for = quota_for
+        self._painters: dict[str, ImagePainter] = {}
+
+    def generate_image(self, prompt: str, references: Sequence[Path] = ()) -> tuple[Path, str]:
+        candidates = self._providers()
+        # 把当前网关已知没暂停的引擎排在前面；若全部暂停则按原顺序尝试兜底报错
+        ordered = [p for p in candidates if self._quota_for(p)]
+        if not ordered:
+            ordered = candidates
+        errors: list[str] = []
+        for provider in ordered:
+            painter = self._painters.get(provider)
+            try:
+                if painter is None:
+                    painter = self._factory(provider)
+                    self._painters[provider] = painter
+                return painter.generate_image(prompt, references)
+            except ModelError as e:
+                log.warning("画图引擎 %s 失败，尝试下一个备用：%s", provider, e)
+                errors.append(f"{provider}：{e}")
+                bad = self._painters.pop(provider, None)
+                if bad is not None:
+                    bad.close()
+        raise ModelError("；".join(errors) or "没有可用的画图引擎")
+
+    def close(self) -> None:
+        for painter in list(self._painters.values()):
+            painter.close()
+        self._painters.clear()
+
 
 def build_skills(
     config: Config,
@@ -41,19 +88,73 @@ def build_skills(
     appearance: AppearanceStore | None = None,
 ) -> list[Skill]:
     sub = config.models.subscription
-    painter = None
-    if gateway.subscription is not None:
+    img_cfg = config.skills.image
 
-        def painter() -> ImagePainter:  # 第一次画图时才启动单独的 Codex 进程
-            return CodexAppServerBackend.from_codex(
-                sub.codex_command,
-                config.data_dir / "codex-image",
-                codex_home=sub.codex_home,
-                overrides=talk_only_overrides(image=True),
-                model=sub.model,
+    def _make_painter(provider: str) -> ImagePainter:
+        if provider == "agy":
+            return AgyBackend.from_agy(
+                sub.agy_command,
+                config.data_dir / "agy-image",
+                app_data_dir=f"{sub.agy_app_data_dir}-image",
+                model=sub.agy_model,
                 effort="low",
-                timeout=config.skills.image.timeout_seconds,
+                timeout=img_cfg.timeout_seconds,
+                instructions=AGY_IMAGE_INSTRUCTIONS,
+                settings_profile="image",
+                persistent_chats=False,
+                enable_native_tools=False,
             )
+        return CodexAppServerBackend.from_codex(
+            sub.codex_command,
+            config.data_dir / "codex-image",
+            codex_home=sub.codex_home,
+            overrides=talk_only_overrides(image=True),
+            model=sub.model,
+            effort="low",
+            timeout=img_cfg.timeout_seconds,
+        )
+
+    def _image_providers() -> list[str]:
+        out: list[str] = []
+        if img_cfg.provider == "auto":
+            active = gateway.active_subscription()
+            if active is not None and active is gateway.backup_subscription:
+                primary = sub.backup_provider
+            elif active is not None:
+                primary = sub.provider
+            elif gateway.subscription is None and sub.backup_provider != "none":
+                primary = sub.backup_provider
+            else:
+                primary = sub.provider
+            if primary != "none":
+                out.append(primary)
+            for extra in (sub.provider, sub.backup_provider, img_cfg.backup_provider):
+                if extra != "none" and extra not in out:
+                    out.append(extra)
+        else:
+            out.append(img_cfg.provider)
+            if img_cfg.backup_provider not in ("none", img_cfg.provider):
+                out.append(img_cfg.backup_provider)
+        return out
+
+    def _provider_quota_ok(provider: str) -> bool:
+        if not sub.enabled:
+            return False
+        if provider == sub.provider and gateway.subscription is not None:
+            return gateway.primary_subscription_available()
+        if provider == sub.backup_provider and gateway.backup_subscription is not None:
+            return gateway.backup_subscription_available()
+        # 画图引擎独立于当前主聊天底座（如主聊天走 AGY、画图优先 Codex）时允许独立尝试
+        return gateway.subscription is not None or gateway.backup_subscription is not None
+
+    def _image_quota_ok() -> bool:
+        return any(_provider_quota_ok(p) for p in _image_providers())
+
+    painter = None
+    if gateway.subscription is not None or gateway.backup_subscription is not None:
+
+        def painter() -> ImagePainter:  # 第一次画图时才懒启动，支持主/备自动接力
+            return _FallbackPainter(_image_providers, _make_painter, _provider_quota_ok)
 
     def deny() -> list[Path]:  # 读文件的黑名单和助手的一样，每次现算（配置和路径都可能变）
         extra = [Path(p) for p in config.skills.agent.extra_deny]
@@ -118,6 +219,18 @@ def build_skills(
     images = ChatImages(log, store, views, access, scope)
     desktop = config.data_dir / "run" / "desktop"  # 屏幕、剪贴板的图：这一轮说完就删
 
+    def _codex_agent_quota_ok() -> bool:
+        """主人电脑助手当前固定走 Codex 引擎：若网关持有 Codex 订阅（主或备）则复用其额度状态，
+        否则与 AGY 主通道解耦，允许 Codex 引擎独立尝试。"""
+        if sub.provider == "codex":
+            return gateway.subscription is not None and gateway.primary_subscription_available()
+        if sub.backup_provider == "codex":
+            return (
+                gateway.backup_subscription is not None
+                and gateway.backup_subscription_available()
+            )
+        return sub.enabled
+
     return [
         Dice(config.skills.dice, config.data_dir / "run" / "dice.sqlite"),
         WebSearch(config.skills.search, config.models.fallback, gateway.ledger),
@@ -125,7 +238,7 @@ def build_skills(
             config.skills.image,
             painter,
             config.data_dir / "run" / "image_quota.json",
-            quota_ok=gateway.subscription_available,
+            quota_ok=_image_quota_ok,
             images=images,
             access=access,
             appearance=appearance,
@@ -136,7 +249,7 @@ def build_skills(
             sub,
             config.models.fallback,
             config.data_dir / "run",
-            quota_ok=lambda: gateway.subscription is not None and gateway.subscription_available(),
+            quota_ok=_codex_agent_quota_ok,
             ledger=gateway.ledger,
         ),
         GroupAgent(
@@ -146,7 +259,11 @@ def build_skills(
             access,
             deny,
             config.data_dir / "run",
-            quota_ok=lambda: gateway.subscription is not None and gateway.subscription_available(),
+            quota_ok=lambda: (
+                sub.provider == "codex"
+                and gateway.subscription is not None
+                and gateway.primary_subscription_available()
+            ),
         ),
         SendFile(files, access),
         Reminders(config.skills.reminders, reminders, people),

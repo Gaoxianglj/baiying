@@ -131,6 +131,9 @@ def render_prompt(messages: list[ChatMessage], json_schema: dict[str, Any] | Non
 
 
 class CodexAppServerBackend:
+    supports_runtime_hooks = True
+    supports_rate_limits = True
+
     def __init__(
         self,
         *,

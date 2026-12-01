@@ -9,6 +9,7 @@
 - [可行性与方向报告](docs/feasibility-report.md)
 - [项目执行计划](docs/project-plan.md)：任务、进度、决策记录
 - [Codex 接入与持久线程](docs/codex-integration-roadmap.md)：持久会话、原生工具与任务续跑设计
+- [AGY 底座双兼容接入计划](docs/agy-integration-plan.md)：Antigravity 官方 CLI（ACP + 本地 MCP）双底座切换、互备与安全边界
 - [真实骰子](docs/dice.md)：CoC 七版骰子指令、奖惩骰规则与审计
 - [跑团使用与规则边界](docs/trpg-system.md) / [AI 主持使用说明](docs/trpg-ai-host.md) / [跑团系统设计](docs/trpg-system-design.md)
 - [群聊与文件修复记录](docs/usability-repair-20261112.md)
@@ -20,7 +21,7 @@ src/companion/
   core/      记忆核心编排：事件入口、模块化上下文组装、空闲抽取与睡眠反思
   life/      情感与生活：AI 版每日安排、衰减心情、主动找主人、额度充足时的自主活动
   memory/    存储层：JSONL 事件日志、SQLite 混合检索索引、自我四层与人物档案
-  models/    模型网关：GPT 订阅（Codex app-server）、DeepSeek 兜底、本地 Ollama 向量/模型、线程索引
+  models/    模型网关：Codex / AGY 双订阅底座（支持互备）、本地受控 MCP 桥接、DeepSeek 兜底、本地 Ollama 向量、线程索引
   skills/    受控技能：约定、搜索、生图/动图、文件读写与 PDF 按页识别、后台任务、电脑/群沙箱助手、骰子、桌面
   trpg/      跑团子系统：团务状态、角色卡、正式检定、KP 资料隔离与 AI 主持
   bodies/    身体适配器：QQ（NapCat WebSocket）、《我的世界》
@@ -85,7 +86,8 @@ uv run ruff check .
   - 正常启停或服务重启后优先通过 `thread/resume` 接回当日线程；若历史缺失或上一轮状态不确定则自动从近 24 小时事件安全重建。
 - **何时轮换新线程**：仅在每日凌晨睡眠总结（先强制分批整理全部会话并提交游标，成功后轮换）、主动 `/忘掉` 记忆或控制台手动修改自我档案/熟络度/解除约定时开启新一轮线程；后台任务线程始终独立，不受聊天轮换影响。
 - **跨聊天共享与兜底保留**：私聊与群聊共享长期记忆，并可即时回忆近 24 小时其他聊天的相关普通消息（最多 6 条，标明来源且不授予跨聊工具权限）。记忆抽取、反思、看图、屏幕与剪贴板仍走独立临时会话；GPT 订阅额度触顶时自动切到 DeepSeek 兜底 API，保留完整无状态提示词，切回主通道时自动同步缺口期间的对话。
-- **底座边界约束**：`codex app-server` 通过独立 `codex_home`（可在 `config.local.toml` 指定如 `data/run/codex-home`）隔离运行，关闭 Codex 自带记忆、MCP、命令行与联网；并在底座指令中约束即使面对代码或运维提问也不切回编程助手模式。
+- **底座边界约束**：`codex app-server` 通过独立 `codex_home`（可在 `config.local.toml` 指定如 `data/run/codex-home`）隔离运行；`agy acp` 通过相对目录 `--app-data-dir`（默认 `~/.gemini/baiying-agy`）与官方 `permissions.deny` 规则隔离运行，关闭底座自带记忆、外部 MCP、命令行与联网；并在底座指令中约束即使面对代码或运维提问也不切回编程助手模式。
+- **双订阅底座与互备**：在 `config.local.toml` 或控制台「设置」中可将 `models.subscription.provider` 切换为 `codex` 或 `agy`（默认模型 `gemini-4-hydrogen` + `medium` 思考强度，均可调），并支持配置 `models.subscription.backup_provider`（`none` / `codex` / `agy`）在主订阅触限后自动接力备用订阅，再回落 DeepSeek；切换底座时通过会话 `policy` 哈希自动退休旧线程并由近 24 小时事件安全重建。另提供 `models.subscription.group_chat_backend`（`auto` / `subscription` / `fallback`）随时将群聊分流至兜底 API。绘图（`skills.image.provider` / `backup_provider`）默认优先走 Codex、AGY 留作备用并在失败/触限时自动接力；主人电脑助手固定走 Codex 沙箱引擎与主聊天解耦，群聊沙箱助手（`GroupAgent`）代码层硬性禁用 AGY 订阅。
 - **群聊自然接话**：群内未 `@` 但句首/句末点名（如“白璎……”）直接回应，句中提及按上下文顺手判断是否接话；合并转发记录与图片 OCR 中出现的名字不会误触发点名。
 
 ## 统一约定系统
@@ -123,7 +125,7 @@ uv run ruff check .
 - **统一聊天目录**：每个聊天固定使用一个文件夹（群聊 `data/workspace/chats/group-群号/`、私聊 `data/workspace/chats/private-QQ号/`），不再按日期分层；重名写入自动编号不覆盖原文件，支持 `.xlsx` 工作表及公式缓存值读取与群云端文件自动拉取。历史收件可用 `uv run python scripts/migrate-chat-files.py` 预览并加 `--apply` 迁移。
 - **PDF 按页识别与缓存**：依赖 `pypdf[crypto]` 与 `pypdfium2`；支持普通文本分段读、【读页】视觉看原页图、【查文档】检索页码，以及【转存文件】后台全文提取与扫描页 OCR（按内容指纹缓存于 `data/run/documents/`）。
 - **后台任务与续跑**：技能调用不设轮次上限，长耗时多步任务可通过【任务】或 `/任务` 交后台执行，状态落盘于 `data/run/tasks.json`（会话索引 `data/run/task-sessions.sqlite`）。支持 `/任务状态`、`/追加任务`、`/停止任务`、`/压缩任务`、`/继续任务`；重启后活跃任务明确标为“已中断”以供核对续跑，附件发送带独立回执不盲目重发。
-- **Codex 原生动态工具**：默认启用 `models.subscription.native_tools = true`，把 Python 技能暴露为结构化工具；不兼容时自动回退文本标记。若需临时回退旧行为，可在控制台关闭“使用原生工具调用”或“PDF 按页读取和缓存”并重启。
+- **原生动态工具（Codex / AGY 本地 MCP）**：默认启用 `models.subscription.native_tools = true`，在 Codex 下通过动态工具、在 AGY 下通过隔离的本地回环 MCP Server（随机 Bearer 鉴权与 `mcp_baiying_*` 权限白名单）暴露 Python 技能，保持逐次权限/熟络度校验；不兼容时自动回退文本标记。若需临时回退旧行为，可在控制台关闭“使用原生工具调用”或“PDF 按页读取和缓存”并重启。
 
 ## 真实骰子与跑团
 
