@@ -2,7 +2,7 @@
 
 > 创建日期：2026-12-01  
 > 开发分支：`feat/agy-backend`（基线提交 `05b1cc8`，已与 `main` 同步，含词库、读书记录与睡眠补记机制；本次升级完成前 `main` 保持不动）  
-> 当前阶段：**阶段 2（`AGY-06`～`AGY-09`）已完成并推送至 `feat/agy-backend`，待进入阶段 3（`AGY-10`～`AGY-12` 实机人设/群聊验证与合入 `main`）**  
+> 当前阶段：**阶段 3（`AGY-10`、`AGY-11` 与 `AGY-12` 文档/回归）已完成并停留在 `feat/agy-backend`，待生图配额恢复补测一次实机 `【画图】` 后合并回 `main`**  
 > 一句话目标：在保留 Codex 完整兼容与全部本地记忆、四层人格、QQ/跑团/文件能力不动的前提下，新增官方 AGY harness（`agy acp` / headless）作为可切换订阅底座，支持配置级平滑切换与回退。
 
 ---
@@ -13,13 +13,14 @@
   - 当前所在分支：`feat/agy-backend`（`main` 仍停留在基线 `05b1cc8`）。
   - 阶段 1 交付已完成并验证：`SubscriptionBackend` 抽象、[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py)（`agy acp`）、工厂路由、TRPG 适配、控制台设置、防泄密黑名单及 `GroupAgent` 硬门禁已全部落地。
   - 阶段 2 交付已完成并验证：[agy_mcp.py](file:///e:/04AI/Agent/src/companion/models/agy_mcp.py) 本地受控 MCP 桥接、AGY 生图（`image` 档位）与自主活动（`life` 档位 + 无额度读数时按日限次触发）、后台任务 `compact_session()` 优雅降级、群聊渠道分流开关与 `GroupAgent` 运行时硬门禁已全部落地。
+  - 阶段 3 交付已完成并验证：`AGY-10` Win11 26H2 `agy acp --sandbox` 实机探针已完成（因沙箱子进程命令报 `STATUS_DLL_INIT_FAILED(-1073741502)` 且无自定义 OS 级黑名单，电脑助手配置落地 `engine = "codex"` 并彻底解耦 AGY 冷却状态）；`AGY-11` 双订阅互备（`backup_provider = "none" | "codex" | "agy"`，`AGY ↔ Codex → DeepSeek` 自动接力、共享 `ChatSessions` 按 `policy` 隔离、画图/自主活动/跑团/控制台概览联动）已全部落地；`AGY-12` 已完成 `README.md`、`config.toml`、控制台说明更新、8 轮真实聊天重放与全量回归。
 - **本机前置状态（2026-12-01 已核实）**：
   - `agy` 路径：`C:\Users\Lingji\AppData\Local\agy\bin\agy.exe`（原生 `.exe`，版本 `1.5.9`，不在 `PATH` 中，[agy_backend.py](file:///e:/04AI/Agent/src/companion/models/agy_backend.py) 已内置自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`）。
   - 登录与套餐：已完成个人账号登录（`Google AI Pro` / `g1-pro-tier`），主人已确认关闭 Interactions 账号级遥测开关。
   - 系统版本：Windows 11 26H2（Build `26300`），满足 ≥24H2 原生沙箱前提。
 - **下一次新对话该做什么**：
-  1. 进入阶段 3（`AGY-10`～`AGY-12`）：按需评估 `AGY-10` 主人电脑助手 / `AGY-11` 双订阅互备（均为可选），并在账户生图配额重置后补充验证一次真实 `【画图】` 实机调用。
-  2. 完成日常人设/群聊实机验收与 `README.md` 配置说明更新（`AGY-12`），全量回归确认后将 `feat/agy-backend` 合并回 `main`。
+  1. 待账户生图配额重置后（预计 2026-12-01 23:05 后），补充验证一次真实 AGY `【画图】`（含多参考图）实机调用。
+  2. 确认无误后将 `feat/agy-backend` 合并回 `main`，并按需在控制台切换 `models.subscription.provider = "agy"`（及可选 `backup_provider = "codex"`）投入日常使用。
 
 ---
 
@@ -137,12 +138,13 @@
 
 ### 阶段 3（可选）：高阶扩展与收尾合并
 
-- [ ] **AGY-10｜主人电脑助手 `AgyAgent` 评估与实现**
-  - 仅在阶段 0 确认本机支持 Win11 24H2+ AppContainer 沙箱、且权限拦截可稳定转交 `/批准` `/拒绝` 时实施，否则保持电脑助手默认走 Codex。
-- [ ] **AGY-11｜双订阅互备（AGY ↔ Codex 自动接力）**
-  - 在均已登录的前提下，支持主订阅触限后先切备用订阅再切 DeepSeek 兜底。
-- [ ] **AGY-12｜全量回归与合并回 `main`**
-  - 跑通 `uv run pytest` 与 `uv run ruff check .`，更新 `README.md` 与配置说明后，将 `feat/agy-backend` 合并回 `main`。
+- [x] **AGY-10｜主人电脑助手 `AgyAgent` 评估与实现**
+  - 已于 2026-12-01 在本机 Win11 26H2 实机探针验证 `agy acp --sandbox`：虽然 `session/request_permission` 可回传完整路径/diff 与 `allow_once` / `reject_once` 选项，但子进程下无论是否 `CREATE_NO_WINDOW`，沙箱内命令均稳定触发退出码 `-1073741502`（`0xC0000142 STATUS_DLL_INIT_FAILED`）无法执行基本工作区命令，且 AGY 不支持向 AppContainer 注入白璎自定义 OS 级目录黑名单。按 AD-04 结论不上线 `AgyAgent`，在 [config.py](file:///e:/04AI/Agent/src/companion/config.py) 显式落地 `AgentSkillConfig.engine = "codex"`，并在 [builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py) 将电脑助手 `quota_ok` 与 AGY 冷却状态解耦（有 Codex 备援时跟随 Codex 备援额度，否则保持独立可用）。
+- [x] **AGY-11｜双订阅互备（AGY ↔ Codex 自动接力）**
+  - 在 [config.py](file:///e:/04AI/Agent/src/companion/config.py) 新增 `models.subscription.backup_provider`（`"none" | "codex" | "agy"`）；在 [gateway.py](file:///e:/04AI/Agent/src/companion/models/gateway.py) 与 [factory.py](file:///e:/04AI/Agent/src/companion/models/factory.py) 实现主/备双订阅独立冷却与额度检查、共享 `ChatSessions` 按 `policy` 哈希安全退休与重建（`subscription` → `backup_subscription` → `fallback` → `local`）；并同步联动画图（[builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py)）、自主活动（[companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py) & [life/core.py](file:///e:/04AI/Agent/src/companion/life/core.py)）、跑团主持（[narrator.py](file:///e:/04AI/Agent/src/companion/trpg/narrator.py) & [host.py](file:///e:/04AI/Agent/src/companion/trpg/host.py)）以及控制台设置与概览展示（[settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py)、[server.py](file:///e:/04AI/Agent/src/companion/web/server.py)、[index.html](file:///e:/04AI/Agent/src/companion/web/static/index.html)）。
+- [ ] **AGY-12｜全量回归、文档更新与合并回 `main`**
+  - [x] 完成 `README.md`、`config.toml` 与控制台说明更新、8 轮真实聊天重放验收、`ruff check .` 与全量 `pytest` 回归（停留在 `feat/agy-backend`）。
+  - [ ] 待账户生图配额恢复后补充实机 `【画图】` 验证，随后将 `feat/agy-backend` 合并回 `main`。
 
 ---
 
@@ -150,7 +152,7 @@
 
 如果以后另开新对话继续推进，可直接复制下面这段话发给新对话：
 
-> 请先阅读 `docs/agy-integration-plan.md`（阶段 0～2 已完成并推送在 `feat/agy-backend`），请按计划推进阶段 3（`AGY-10`～`AGY-12`：按需评估可选能力、补充配额恢复后的实机画图验证、完成日常人设/群聊验收与配置文档更新后合并回 `main`）。
+> 请先阅读 `docs/agy-integration-plan.md`（阶段 0～3 代码、双订阅互备、文档与全量回归均已完成并停留在 `feat/agy-backend`），请先执行一次真实 AGY `【画图】`（含参考图）实机验收；确认通过后将 `feat/agy-backend` 合并回 `main`。
 
 ---
 
@@ -204,3 +206,23 @@
     - `AGY-06` 原生 MCP 技能（`Dice` `1d20`）：✅ **通过**。真实 `agy.exe` 经 `LocalMcpBridge` 实际调用了 `baiying_*` 真实骰子工具（`1d20 = 5`）并在回复中准确报出结果 `'掷好了，这次 1d20 的结果是 5。'`。
     - `AGY-07` 真实 `AgyBackend.generate_image()`：⚠️ **遇到上游配额限制（代码路径已验证）**。真实 `agy.exe` 按 `image` 档位成功拉起 `image-generator` 子代理，因账户生图配额当下触发 `ResourceExhausted / HTTP 429`（提示约 3h44m34s 后重置），`generate_image()` 按预期捕获并转换为可读 `ModelError` 抛出；前期已验证真实 `agy.exe` `image-generator` 可在 `brain/<session_id>/` 落盘 `.jpg`，且阶段 2 单测完整覆盖了路径校验与复制逻辑。建议在阶段 3（`AGY-10`～`AGY-12`）配额恢复后补充一次实机 `【画图】` 验收。
   - 已清理临时隔离测试目录 `~/.gemini/baiying-agy-p2e2e*`。
+
+---
+
+## 十一、阶段 3 实施与验收记录（2026-12-01）
+
+- **`AGY-10` 主人电脑助手实机沙箱探针与结论**：
+  - 在本机 Win11 26H2（Build `26300`）隔离测试 `agy.exe acp --sandbox`（`v1.5.9`，`enableTerminalSandbox: true`）：
+    1. **审批协议面可用**：`toolPermission: "default"` 下，`session/request_permission` 可回传完整的 `toolCall`（含 `name`、`args`、`locations`、`content[].diff`）与 `allow_once` / `reject_once` 选项。
+    2. **OS 沙箱命令执行阻断**：在 `agy acp --sandbox` 子进程内（无论是否传 `CREATE_NO_WINDOW`），执行 `run_command`（`BypassSandbox=false`）稳定报退出码 `-1073741502`（`0xC0000142 STATUS_DLL_INIT_FAILED`）且无任何输出，无法完成基本工作区写入。
+    3. **黑名单粒度不足**：AGY `permissions.deny` 仅作用于内置工具，不支持向 Windows AppContainer 注入白璎自定义的 OS 级目录拒绝列表（`.env`、`config.local.toml`、`data/memory`、`data/run`、`data/trpg` 等）。
+  - **决策与落地**：遵循 AD-04，现阶段不上线 `AgyAgent`，在 [config.py](file:///e:/04AI/Agent/src/companion/config.py) 显式新增 `AgentSkillConfig.engine: Literal["codex"] = "codex"`，并在 [builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py) 将 `CodexAgent.quota_ok` 与 AGY 主通道冷却状态解耦（配置 Codex 备援时跟随 Codex 备援额度，否则保持独立可用）。已清理临时探针目录 `~/.gemini/baiying-agy-probe*`。
+- **`AGY-11` 双订阅互备（`AGY ↔ Codex → DeepSeek`）核心交付**：
+  - [config.py](file:///e:/04AI/Agent/src/companion/config.py) 与 [config.toml](file:///e:/04AI/Agent/config.toml)：新增 `models.subscription.backup_provider`（`"none" | "codex" | "agy"`，默认 `"none"`）。
+  - [gateway.py](file:///e:/04AI/Agent/src/companion/models/gateway.py) 与 [factory.py](file:///e:/04AI/Agent/src/companion/models/factory.py)：`ModelGateway` 支持主/备双订阅独立冷却与额度检查（`subscription` → `backup_subscription` → `fallback` → `local`）；双订阅共享 `ChatSessions` 并按 `policy` 哈希安全隔离和自动重建线程；新增 `primary_subscription_available()`、`backup_subscription_available()`、`active_subscription()`；同源备援自动跳过、备订阅初始化失败不阻塞主订阅。
+  - 业务与控制台联动：[builtin.py](file:///e:/04AI/Agent/src/companion/skills/builtin.py)（画师自动切换备订阅、`GroupAgent` 仍硬禁 AGY）、[companion.py](file:///e:/04AI/Agent/src/companion/core/companion.py) 与 [life/core.py](file:///e:/04AI/Agent/src/companion/life/core.py)（自主活动按当前活跃订阅自适应 5h 窗口/日限次）、[narrator.py](file:///e:/04AI/Agent/src/companion/trpg/narrator.py) 与 [host.py](file:///e:/04AI/Agent/src/companion/trpg/host.py)（跑团额度检查与 `agy_model` 记录对齐）、[settings.py](file:///e:/04AI/Agent/src/companion/web/settings.py) / [server.py](file:///e:/04AI/Agent/src/companion/web/server.py) / [index.html](file:///e:/04AI/Agent/src/companion/web/static/index.html)（控制台设置、动态主订阅标题、备用订阅状态与 Codex 额度窗口展示）。
+- **`AGY-12` 文档、重放与回归验收（停留在 `feat/agy-backend`，待生图配额重置后补测再合入 `main`）**：
+  - 更新 [README.md](file:///e:/04AI/Agent/README.md)、[config.toml](file:///e:/04AI/Agent/config.toml) 及控制台设置文案。
+  - 新增 [tests/test_agy_phase3.py](file:///e:/04AI/Agent/tests/test_agy_phase3.py)（8 项单测），并顺手消除 [tests/test_agy_backend.py](file:///e:/04AI/Agent/tests/test_agy_backend.py)（`test_agy_cancel_via_run_control` 0.25s 定时竞态）与 [tests/test_tasks.py](file:///e:/04AI/Agent/tests/test_tasks.py)（Windows 15.6ms 定时器粒度边界）两处历史偶发抖动。
+  - 真实历史聊天 8 轮重放（`scripts/replay.py --provider agy --backend subscription --limit 8`，输出至 `data/replay/20261201-200651.md`）：私聊 5 轮自然温润贴合人设，群聊引用图提问诚实克制，非点名闲聊正确触发`（不回复）`，无任何动作标记泄漏或技术助手腔。
+  - 静态检查与测试：`ruff check .` 零报错；全量 `pytest -q`（沙箱外）**974 passed, 24 skipped**（修复上述两项定时抖动后，复跑 `tests/test_agy_backend.py` + `tests/test_agy_phase2.py` + `tests/test_agy_phase3.py` + `tests/test_tasks.py` **40 passed**）。

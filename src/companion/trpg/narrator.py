@@ -173,8 +173,9 @@ class Narrator:
         gateway = self._gateway()
         # 只读额度不产生模型token；不将订阅百分比承诺为固定可用轮数。
         if not self.factory:
-            ready = gateway.subscription_available()
-            limits = gateway.subscription.last_rate_limits if gateway.subscription else None
+            active_sub = gateway.active_subscription()
+            ready = active_sub is not None
+            limits = active_sub.last_rate_limits if active_sub else None
             if limits and limits.max_used_percent() >= cfg.stop_at_used_percent:
                 return "（已进入额度保留区，暂停AI描写；查询、骰子、存档和已配置行动仍可使用。）"
             if (
@@ -305,12 +306,14 @@ class Narrator:
             ),
             ChatMessage("user", dump({"action": action[:700], "choices": options})),
         ]
+        sub_cfg = self.config.models.subscription
         request = dump(
             {
                 "messages": [m.content for m in messages],
                 "version": campaign["version"],
                 "actor": ctx.person_id,
-                "model": self.config.models.subscription.model,
+                "provider": sub_cfg.provider,
+                "model": sub_cfg.agy_model if sub_cfg.provider == "agy" else sub_cfg.model,
             }
         )
         raw = self.generate(campaign["id"], messages, request, "trpg_intent")

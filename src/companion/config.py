@@ -62,6 +62,7 @@ class SubscriptionConfig(_Section):
 
     enabled: bool = True
     provider: Literal["codex", "agy"] = "codex"
+    backup_provider: Literal["none", "codex", "agy"] = "none"  # 主订阅触限时自动接力的备用订阅
     codex_command: str = "codex"
     codex_home: Path | None = None  # 独立保存 Codex 登录与会话，不混入桌面端
     model: str | None = None  # None 表示用 Codex 的默认模型；可选值见 app-server 的 model/list
@@ -336,6 +337,9 @@ class AgentSkillConfig(_Section):
     """
 
     enabled: bool = True
+    # 独立于主聊天底座的电脑助手引擎；2026-12-01 Win11 26H2 实测 agy acp --sandbox 子进程命令报
+    # STATUS_DLL_INIT_FAILED(-1073741502) 且不支持自定义 OS 级黑名单，故当前锁定为 codex。
+    engine: Literal["codex"] = "codex"
     workspace: Path = Path("data/workspace")  # 相对于项目根目录
     extra_deny: list[str] = []  # 额外的黑名单路径（绝对路径，或相对于项目根目录）
     effort: str = "medium"

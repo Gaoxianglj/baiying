@@ -235,18 +235,25 @@ def test_agy_cancel_via_run_control(tmp_path, monkeypatch):
     backend = AgyBackend(command=[sys.executable, FAKE_AGY], workdir=tmp_path, timeout=10.0)
     stopped = threading.Event()
     pending_receipts = []
+
+    def on_receipt(iid, ok, detail):
+        pending_receipts.append((iid, ok, detail))
+        stopped.set()
+
     control = RunControl(
         stopped=stopped,
         pending=lambda: [{"id": "p1", "text": "追加"}],
-        receipt=lambda iid, ok, detail: pending_receipts.append((iid, ok, detail)),
+        receipt=on_receipt,
     )
-    threading.Timer(0.25, stopped.set).start()
+    fallback_timer = threading.Timer(2.0, stopped.set)
+    fallback_timer.start()
     try:
         with pytest.raises(ModelError, match="已取消") as exc:
             backend.chat(MESSAGES, control=control)
         assert not exc.value.retryable
         assert pending_receipts and pending_receipts[0][:2] == ("p1", False)
     finally:
+        fallback_timer.cancel()
         backend.close()
 
 

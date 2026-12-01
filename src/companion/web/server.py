@@ -237,19 +237,26 @@ class ConsoleApp:
         c = self.companion
         config = load_config(self.root)
         windows: list[dict[str, Any]] = []
-        sub = c.gateway.subscription
+        rate_sub = next(
+            (
+                b
+                for b in (c.gateway.subscription, c.gateway.backup_subscription)
+                if b is not None and getattr(b, "supports_rate_limits", True)
+            ),
+            None,
+        )
         now = datetime.now(UTC)
-        if sub is not None and getattr(sub, "supports_rate_limits", True) and (
+        if rate_sub is not None and (
             refresh or self._limits_at is None or (now - self._limits_at).seconds > 60
         ):
             try:
-                sub.read_rate_limits()
+                rate_sub.read_rate_limits()
                 self._limits_at = now
             except ModelError as e:
                 log.warning("读取订阅额度失败：%s", e)
-        if sub is not None and sub.last_rate_limits is not None:
+        if rate_sub is not None and rate_sub.last_rate_limits is not None:
             seen = set()
-            for w in sub.last_rate_limits.windows:
+            for w in rate_sub.last_rate_limits.windows:
                 key = (w.window_minutes, w.used_percent)
                 if key in seen:
                     continue
@@ -270,6 +277,7 @@ class ConsoleApp:
         return {
             "persona": config.persona.name,
             "subscription_provider": config.models.subscription.provider,
+            "backup_provider": config.models.subscription.backup_provider,
             "backends": [
                 {"name": s.name, "available": s.available, "detail": s.detail}
                 for s in c.gateway.status()

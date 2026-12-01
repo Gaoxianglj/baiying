@@ -481,15 +481,20 @@ pages.overview = async (refresh = false) => {
   setPersona(d.persona);
   const m = d.memory, fb = d.fallback;
   const backend = name => d.backends.find(b => b.name === name) || {};
-  const sub = backend("subscription"), fbs = backend("fallback");
+  const sub = backend("subscription"), bsub = backend("backup_subscription"), fbs = backend("fallback");
+  const subTitle = d.subscription_provider === "agy" ? "AGY 订阅" : "GPT 订阅";
+  const backupLabel = d.backup_provider === "agy" ? "AGY" : d.backup_provider === "codex" ? "Codex" : "";
+  const backupHtml = bsub.name ? `<p class="faint" style="margin:0 0 10px"><span class="dot ${bsub.available ? "on" : "off"}"></span>备用订阅${backupLabel ? "（" + backupLabel + "）" : ""}：${esc(bsub.detail || "")}</p>` : "";
   const pct = fb.budget ? Math.min(100, fb.spent / fb.budget * 100) : 0;
   const barCls = p => p >= 100 ? "bar full" : p >= 80 ? "bar warn" : "bar";
   const windowName = mins => mins === 300 ? "5 小时窗口" : mins === 10080 ? "7 天窗口" : mins ? `${mins} 分钟窗口` : "额度窗口";
+  const noQuotaMsg = d.subscription_provider === "agy" && d.backup_provider !== "codex"
+    ? "AGY 底座无主动额度读数（触限时自动冷却并切换）" : "暂时读不到额度信息";
   const quotas = d.quota_windows.length ? d.quota_windows.map(w => `
       <div class="quota">
         <div class="row"><span>${windowName(w.minutes)}</span><span class="muted">已用 <b>${w.used}%</b> · ${w.resets_at ? fmtTime(w.resets_at) + " 重置" : ""}</span></div>
         <div class="${barCls(w.used)}"><i style="width:${w.used}%"></i></div>
-      </div>`).join("") : '<p class="faint">暂时读不到额度信息</p>';
+      </div>`).join("") : `<p class="faint">${noQuotaMsg}</p>`;
   main.innerHTML = `
     <div class="hero">
       <h2>${greeting()}，这里是${esc(d.persona)}的控制台</h2>
@@ -497,9 +502,10 @@ pages.overview = async (refresh = false) => {
     </div>
     <div class="grid cols-2">
       <div class="card">
-        <h3><span class="dot ${sub.available ? "on" : "off"}"></span>GPT 订阅
+        <h3><span class="dot ${sub.available ? "on" : "off"}"></span>${subTitle}
           <span style="margin-left:auto"><button class="btn small" id="refreshQuota">刷新额度</button></span></h3>
-        <p class="faint" style="margin:-6px 0 12px">${esc(sub.detail || "")}</p>
+        <p class="faint" style="margin:-6px 0 10px">${esc(sub.detail || "")}</p>
+        ${backupHtml}
         ${quotas}
       </div>
       <div class="card">

@@ -80,12 +80,23 @@ class BackendStatus:
     detail: str
 
 
+@dataclass
+class _SubSlot:
+    name: str
+    backend: SubscriptionBackend | None
+    error: str | None = None
+    paused_until: datetime | None = None
+    limits_checked_at: datetime | None = None
+
+
 class ModelGateway:
     def __init__(
         self,
         *,
         subscription: SubscriptionBackend | None = None,
         subscription_error: str | None = None,
+        backup_subscription: SubscriptionBackend | None = None,
+        backup_subscription_error: str | None = None,
         switch_at_used_percent: float = 99.0,
         fallback: PricedBackend | None = None,
         local: PricedBackend | None = None,
@@ -93,21 +104,56 @@ class ModelGateway:
     ) -> None:
         self.subscription = subscription
         self.subscription_error = subscription_error
+        self.backup_subscription = backup_subscription
+        self.backup_subscription_error = backup_subscription_error
         self.switch_at = switch_at_used_percent
         self.fallback = fallback
         self.local = local
         self.ledger = ledger
         self.prefer: Prefer = "auto"
-        self._paused_until: datetime | None = None
-        self._limits_checked_at: datetime | None = None
+        self._primary = _SubSlot("subscription", subscription, subscription_error)
+        self._backup = _SubSlot(
+            "backup_subscription", backup_subscription, backup_subscription_error
+        )
         self._lock = threading.Lock()
 
+    @property
+    def _paused_until(self) -> datetime | None:
+        return self._primary.paused_until
+
+    @_paused_until.setter
+    def _paused_until(self, value: datetime | None) -> None:
+        self._primary.paused_until = value
+
+    @property
+    def _limits_checked_at(self) -> datetime | None:
+        return self._primary.limits_checked_at
+
+    @_limits_checked_at.setter
+    def _limits_checked_at(self, value: datetime | None) -> None:
+        self._primary.limits_checked_at = value
+
+    def _sync_slots(self) -> None:
+        """保持槽位引用与外部直接赋值（测试常见）同步。"""
+        self._primary.backend = self.subscription
+        self._primary.error = self.subscription_error
+        self._backup.backend = self.backup_subscription
+        self._backup.error = self.backup_subscription_error
+
+    def _sub_slots(self) -> list[_SubSlot]:
+        self._sync_slots()
+        return [self._primary, self._backup]
+
     def close(self) -> None:
-        if self.subscription is not None:
-            self.subscription.close()
-            sessions = getattr(self.subscription, "sessions", None)
-            if sessions is not None:
-                sessions.close()
+        self._sync_slots()
+        closed_sessions: set[int] = set()
+        for slot in (self._primary, self._backup):
+            if slot.backend is not None:
+                slot.backend.close()
+                sessions = getattr(slot.backend, "sessions", None)
+                if sessions is not None and id(sessions) not in closed_sessions:
+                    closed_sessions.add(id(sessions))
+                    sessions.close()
         for b in (self.fallback, self.local):
             if b is not None:
                 b.client.close()
@@ -130,6 +176,7 @@ class ModelGateway:
         control: RunControl | None = None,
         prefer: Prefer | None = None,
     ) -> ChatResult:
+        self._sync_slots()
         errors: list[str] = []
         active_prefer = prefer or self.prefer
         for name in self._order(prefer):
@@ -139,17 +186,18 @@ class ModelGateway:
             try:
                 if observer is not None:
                     observer("backend/changed", {"backend": name})
-                if name == "subscription":
-                    if not self._subscription_ready(now):
+                if name in ("subscription", "backup_subscription"):
+                    slot = self._primary if name == "subscription" else self._backup
+                    if not self._slot_ready(slot, now):
                         continue
-                    assert self.subscription is not None
-                    result = self.subscription.chat(
+                    assert slot.backend is not None
+                    result = slot.backend.chat(
                         messages, json_schema=json_schema, max_tokens=max_tokens,
                         **({"tools": tools, "observer": observer, "control": control}
-                           if getattr(self.subscription, "supports_runtime_hooks", False) else {}),
+                           if getattr(slot.backend, "supports_runtime_hooks", False) else {}),
                         **({"session_key": session_key, "session_messages": session_messages,
                             "session_bootstrap": session_bootstrap}
-                           if session_key and getattr(self.subscription, "sessions", None)
+                           if session_key and getattr(slot.backend, "sessions", None)
                            is not None else {}),
                     )
                 else:
@@ -167,10 +215,11 @@ class ModelGateway:
             except ModelError as e:
                 errors.append(f"{name}：{e}")
                 log.warning("%s 调用失败：%s", name, e)
-                if name == "subscription" and e.retryable:
-                    self._pause_subscription(now)
+                if name in ("subscription", "backup_subscription") and e.retryable:
+                    self._pause_slot(self._primary if name == "subscription" else self._backup, now)
                 if not e.retryable and active_prefer == name:
-                    break
+                    if not (name == "subscription" and self.backup_subscription is not None):
+                        break
                 continue
             if json_schema is not None:
                 result.text = _extract_json_text(result.text)
@@ -178,22 +227,35 @@ class ModelGateway:
         raise ModelError("所有模型后端都不可用：" + ("；".join(errors) or "没有可用的后端"))
 
     def note_response(self, result: ChatResult, event_id: str) -> None:
-        note = getattr(self.subscription, "note_response", None)
-        if note is not None and result.backend == self.subscription.name:
-            note(result, event_id)
+        for slot in self._sub_slots():
+            backend = slot.backend
+            if backend is None:
+                continue
+            note = getattr(backend, "note_response", None)
+            if note is not None and result.backend == backend.name:
+                note(result, event_id)
+                return
 
     def rotate_chat_sessions(self, reason: str) -> int:
-        rotate = getattr(self.subscription, "rotate_sessions", None)
-        return rotate(reason) if rotate is not None else 0
+        total = 0
+        for slot in self._sub_slots():
+            rotate = getattr(slot.backend, "rotate_sessions", None)
+            if rotate is not None:
+                total += rotate(reason)
+        return total
 
     def interrupt_current(self) -> None:
-        interrupt = getattr(self.subscription, "interrupt_current", None)
-        if interrupt is not None:
-            interrupt()
+        for slot in self._sub_slots():
+            interrupt = getattr(slot.backend, "interrupt_current", None)
+            if interrupt is not None:
+                interrupt()
 
     def compact_session(self, key: str, observer: Observer | None = None) -> bool:
-        compact = getattr(self.subscription, "compact_session", None)
-        return compact(key, observer) if compact else False
+        for slot in self._sub_slots():
+            compact = getattr(slot.backend, "compact_session", None)
+            if compact and compact(key, observer):
+                return True
+        return False
 
     def chat_json(
         self,
@@ -214,19 +276,22 @@ class ModelGateway:
 
     # ---- 状态 ----
 
+    def _slot_status(self, slot: _SubSlot, now: datetime) -> BackendStatus:
+        if slot.backend is None:
+            return BackendStatus(slot.name, False, slot.error or "未启用")
+        limits = slot.backend.last_rate_limits
+        used = f"，额度已用 {limits.max_used_percent():.0f}%" if limits else ""
+        if slot.paused_until and now < slot.paused_until:
+            detail = f"暂停至 {slot.paused_until.astimezone():%m-%d %H:%M}{used}"
+            return BackendStatus(slot.name, False, detail)
+        return BackendStatus(slot.name, True, "可用" + used)
+
     def status(self, now: datetime | None = None) -> list[BackendStatus]:
+        self._sync_slots()
         now = now or datetime.now(UTC)
-        out: list[BackendStatus] = []
-        if self.subscription is None:
-            out.append(BackendStatus("subscription", False, self.subscription_error or "未启用"))
-        else:
-            limits = self.subscription.last_rate_limits
-            used = f"，额度已用 {limits.max_used_percent():.0f}%" if limits else ""
-            if self._paused_until and now < self._paused_until:
-                detail = f"暂停至 {self._paused_until.astimezone():%m-%d %H:%M}{used}"
-                out.append(BackendStatus("subscription", False, detail))
-            else:
-                out.append(BackendStatus("subscription", True, "可用" + used))
+        out: list[BackendStatus] = [self._slot_status(self._primary, now)]
+        if self._backup.backend is not None or self._backup.error:
+            out.append(self._slot_status(self._backup, now))
         for name, priced in (("fallback", self.fallback), ("local", self.local)):
             if priced is None:
                 out.append(BackendStatus(name, False, "未配置"))
@@ -243,51 +308,83 @@ class ModelGateway:
     # ---- 内部 ----
 
     def _order(self, prefer: Prefer | None = None) -> list[str]:
-        default = ["subscription", "fallback", "local"]
+        default = ["subscription"]
+        if self.backup_subscription is not None:
+            default.append("backup_subscription")
+        default.extend(["fallback", "local"])
         chosen = prefer or self.prefer
         if chosen == "auto":
             return default
+        if chosen == "subscription":
+            return default
         return [chosen] + [n for n in default if n != chosen]
 
+    def primary_subscription_available(self, now: datetime | None = None) -> bool:
+        """主订阅现在能用（已配置、额度没到切换阈值且未冷却）。"""
+        self._sync_slots()
+        return self._slot_ready(self._primary, now)
+
+    def backup_subscription_available(self, now: datetime | None = None) -> bool:
+        """备用订阅现在能用（已配置、额度没到切换阈值且未冷却）。"""
+        self._sync_slots()
+        return self._slot_ready(self._backup, now)
+
+    def active_subscription(self, now: datetime | None = None) -> SubscriptionBackend | None:
+        """返回当前可用的订阅后端（优先主订阅，主不可用时返回备用订阅）。"""
+        self._sync_slots()
+        if self._slot_ready(self._primary, now):
+            return self._primary.backend
+        if self._slot_ready(self._backup, now):
+            return self._backup.backend
+        return None
+
     def subscription_available(self, now: datetime | None = None) -> bool:
-        """订阅现在能用（已配置、额度没到切换阈值）。"""
-        return self._subscription_ready(now)
+        """主订阅或备用订阅任一可用即返回 True。"""
+        return self.active_subscription(now) is not None
 
     def _subscription_ready(self, now: datetime | None) -> bool:
-        if self.subscription is None:
+        self._sync_slots()
+        return self._slot_ready(self._primary, now)
+
+    def _slot_ready(self, slot: _SubSlot, now: datetime | None) -> bool:
+        backend = slot.backend
+        if backend is None:
             return False
         now = now or datetime.now(UTC)
         need_check = False
         with self._lock:
-            if self._paused_until and now < self._paused_until:
+            if slot.paused_until and now < slot.paused_until:
                 return False
-            if not getattr(self.subscription, "supports_rate_limits", True):
+            if not getattr(backend, "supports_rate_limits", True):
                 return True
-            if self._limits_checked_at is None or now - self._limits_checked_at > RATE_LIMIT_CACHE:
-                self._limits_checked_at = now
+            if slot.limits_checked_at is None or now - slot.limits_checked_at > RATE_LIMIT_CACHE:
+                slot.limits_checked_at = now
                 need_check = True
         if not need_check:
             return True
         try:
-            limits = self.subscription.read_rate_limits()
+            limits = backend.read_rate_limits()
         except ModelError as e:
-            log.warning("读取订阅额度失败：%s", e)
+            log.warning("读取订阅额度失败（%s）：%s", slot.name, e)
             return True  # 读不到额度也先试着用，失败会触发暂停
         if limits is not None and limits.max_used_percent() >= self.switch_at:
             reset = limits.reset_time(self.switch_at)
             paused_until = reset if reset and reset > now else now + DEFAULT_COOLDOWN
             with self._lock:
-                self._paused_until = paused_until
-            log.info("订阅额度已用到阈值，暂停至 %s", paused_until)
+                slot.paused_until = paused_until
+            log.info("订阅额度已用到阈值（%s），暂停至 %s", slot.name, paused_until)
             return False
         return True
 
     def _pause_subscription(self, now: datetime | None) -> None:
+        self._pause_slot(self._primary, now)
+
+    def _pause_slot(self, slot: _SubSlot, now: datetime | None) -> None:
         now = now or datetime.now(UTC)
-        limits = self.subscription.last_rate_limits if self.subscription else None
+        limits = slot.backend.last_rate_limits if slot.backend else None
         reset = limits.reset_time(self.switch_at) if limits else None
         with self._lock:
-            self._paused_until = reset if reset and reset > now else now + DEFAULT_COOLDOWN
+            slot.paused_until = reset if reset and reset > now else now + DEFAULT_COOLDOWN
 
     def _within_budget(self, name: str, priced: PricedBackend, now: datetime | None) -> bool:
         if priced.monthly_budget_usd is None or self.ledger is None:

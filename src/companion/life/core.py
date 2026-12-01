@@ -287,10 +287,11 @@ class Life:
         # 额度读数缓存 5 分钟，先看它，免得每分钟都去问订阅。
         if self.gateway.prefer not in ("auto", "subscription"):
             return None
-        if not self.gateway.subscription_available(now):
+        active_sub = self.gateway.active_subscription(now)
+        if active_sub is None:
             return None
         session = QuotaSession.from_json(self.index.get_meta(QUOTA_META))
-        if getattr(self.gateway.subscription, "supports_rate_limits", True):
+        if getattr(active_sub, "supports_rate_limits", True):
             limits = self._rate_limits(now)
             if limits is None:
                 return None
@@ -352,7 +353,7 @@ class Life:
     def _rate_limits(self, now: datetime) -> RateLimits | None:
         if self._limits is not None and now - self._limits[0] < LIMITS_MAX_AGE:
             return self._limits[1]
-        sub = self.gateway.subscription
+        sub = self.gateway.active_subscription(now)
         if sub is None:
             return None
         try:

@@ -1227,46 +1227,46 @@ class Companion:
         return setting if setting != "auto" else None
 
     def _life_backend_factory(self) -> Callable[[], LifeBackend] | None:
-        """做自主活动用的独立订阅进程（能联网搜索、能画图）；没有订阅就没有自主活动。"""
-        if self.gateway.subscription is None:
+        """做自主活动用的独立订阅进程（能联网搜索、能画图）；没有订阅就没有自主活动，支持主备互备。"""
+        if self.gateway.subscription is None and self.gateway.backup_subscription is None:
             return None
         sub = self.config.models.subscription
         timeout = self.config.life.activities.timeout_seconds
-        if sub.provider == "agy":
-            workdir = self.config.data_dir / "agy-life"
-            instructions = AGY_LIFE_INSTRUCTIONS.format(name=self.name)
 
-            def make() -> LifeBackend:
+        def make() -> LifeBackend:
+            active = self.gateway.active_subscription()
+            if active is not None and active is self.gateway.backup_subscription:
+                chosen = sub.backup_provider
+            elif active is not None:
+                chosen = sub.provider
+            elif self.gateway.subscription is None and sub.backup_provider != "none":
+                chosen = sub.backup_provider
+            else:
+                chosen = sub.provider
+            if chosen == "agy":
                 return AgyBackend.from_agy(
                     sub.agy_command,
-                    workdir,
+                    self.config.data_dir / "agy-life",
                     app_data_dir=f"{sub.agy_app_data_dir}-life",
                     model=sub.agy_model,
                     effort="low",
                     timeout=timeout,
                     name="life",
-                    instructions=instructions,
+                    instructions=AGY_LIFE_INSTRUCTIONS.format(name=self.name),
                     settings_profile="life",
                     persistent_chats=False,
                     enable_native_tools=False,
                 )
-
-            return make
-
-        workdir = self.config.data_dir / "codex-life"
-        instructions = LIFE_INSTRUCTIONS.format(name=self.name)
-
-        def make() -> LifeBackend:
             return CodexAppServerBackend.from_codex(
                 sub.codex_command,
-                workdir,
+                self.config.data_dir / "codex-life",
                 codex_home=sub.codex_home,
                 overrides=talk_only_overrides(image=True, web=True),
                 model=sub.model,
                 effort="low",
                 timeout=timeout,
                 name="life",
-                instructions=instructions,
+                instructions=LIFE_INSTRUCTIONS.format(name=self.name),
             )
 
         return make
