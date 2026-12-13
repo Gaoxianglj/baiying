@@ -374,6 +374,7 @@ class TaskBook:
 class TaskControl(Skill):
     name = "background_tasks"
     label = "后台任务"
+    priority = -10  # 允许主人助手/群沙箱在各自权限场合覆盖【任务】标记
     markers = {
         "任务": "【任务：完整要求和文件路径】把耗时的多步读写、整理、转存交给后台持续执行。"
                 "真正登记后才算开始，做完或失败都会通知；普通聊天结束不影响后台任务。",
@@ -398,6 +399,8 @@ class TaskControl(Skill):
     def _render_context(self, ctx: SkillContext, *, include_updated_at: bool) -> str:
         try:
             rows = self.book.visible(ctx)
+            if not rows:
+                return ""
             active = [r for r in rows if r["state"] in ACTIVE]
             latest = [r for r in rows if r["state"] not in ACTIVE][-1:]
             # 每轮只给真实状态水位；要求、旧结果与附件在显式查询时再读取。
@@ -408,7 +411,7 @@ class TaskControl(Skill):
                     else f"任务 {r['id']}：{LABELS[r['state']]}；{r['steps']}步"
                 )
                 for r in [*active[:3], *latest]
-            ) or "当前聊天没有已登记的后台任务，后台没有在继续执行。"
+            )
         except (OSError, ValueError, KeyError):
             log.exception("任务记录无法读取")
             status = "任务记录暂时无法读取，不能确认后台状态；不要声称任务不存在或已完成。"
@@ -417,9 +420,16 @@ class TaskControl(Skill):
                 "状态不明就用任务状态查询，不要猜。群里的多步工作应先登记【任务】。")
 
     def markers_for(self, ctx: SkillContext) -> dict[str, str]:
+        try:
+            has_tasks = bool(self.book.visible(ctx))
+        except (OSError, ValueError, KeyError):
+            has_tasks = True
+        allowed_keys = {"任务状态"}
         if ctx.channel.startswith("group:"):
-            return self.markers
-        return {k: v for k, v in self.markers.items() if k != "任务"}
+            allowed_keys.add("任务")
+        if has_tasks:
+            allowed_keys.update({"继续任务", "停止任务", "追加任务", "压缩任务"})
+        return {k: v for k, v in self.markers.items() if k in allowed_keys}
 
     def run(self, marker: str, arg: str, ctx: SkillContext) -> SkillResult:
         if marker == "追加任务":

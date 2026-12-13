@@ -172,6 +172,7 @@ class Skill:
     aliases: ClassVar[tuple[str, ...]] = ()  # 兼容旧标记名：可执行、可剥离，但不写进提示词
     takes_block = False  # 标记后面可以跟 <<<内容>>>，内容接在参数后面（用 ｜ 隔开）
     bare = False  # 不用参数：只写【标记】也算
+    priority: int = 0  # 同名标记解析优先级：值越大越优先（默认 0，兜底控制技能设为负数）
 
     def enabled(self) -> bool:
         return True
@@ -224,15 +225,19 @@ class Skills:
         for s in self.all:
             s.close()
 
+    def _ordered(self, skills: list[Skill]) -> list[Skill]:
+        """按 priority 升序排列，使得高优先级技能在后覆盖低优先级技能（与 dict 覆盖一致）。"""
+        return sorted(skills, key=lambda s: s.priority)
+
     def available(self, ctx: SkillContext | None) -> list[Skill]:
         if ctx is None or not self.cfg.enabled:
             return []
-        return [s for s in self.all if s.enabled() and s.allowed(ctx)]
+        return self._ordered([s for s in self.all if s.enabled() and s.allowed(ctx)])
 
     def channel_available(self, ctx: SkillContext | None) -> list[Skill]:
         if ctx is None or not self.cfg.enabled:
             return []
-        return [s for s in self.all if s.enabled() and s.channel_allowed(ctx)]
+        return self._ordered([s for s in self.all if s.enabled() and s.channel_allowed(ctx)])
 
     def can_use(self, marker: str, ctx: SkillContext | None) -> bool:
         return any(marker in s.markers_for(ctx) for s in self.available(ctx))
@@ -251,30 +256,67 @@ class Skills:
                 by_marker[marker] = f"- {usage}"
         return list(by_marker.values())
 
-    def prompt_parts(self, ctx: SkillContext | None) -> tuple[str, list[str]]:
+    def prompt_parts(
+        self, ctx: SkillContext | None, *, native_tools: bool = False
+    ) -> tuple[str, list[str]]:
         """工具说明按版本复用，任务/群/文件夹等实时状态每轮刷新。"""
         skills = self.available(ctx)
         if not skills:
             return "", []
-        lines = self._marker_lines(skills, ctx)
         notes = [note for s in skills if (note := s.context(ctx))]
+        if native_tools:
+            return self._native_usage(skills, ctx), notes
+        lines = self._marker_lines(skills, ctx)
         return self._usage(lines), notes
 
     def session_prompt_parts(
-        self, ctx: SkillContext | None
+        self, ctx: SkillContext | None, *, native_tools: bool = False
     ) -> tuple[str, list[tuple[str, str]]]:
         """持久会话专用：工具说明按频道固定，实时状态按技能名独立去重。"""
         channel_skills = self.channel_available(ctx)
         if not channel_skills:
             return "", []
-        lines = self._marker_lines(channel_skills, ctx)
         active_skills = self.available(ctx)
         notes = [
             (s.name or f"skill_{i}", note)
             for i, s in enumerate(active_skills)
             if (note := s.session_context(ctx))
         ]
+        if native_tools:
+            return self._native_usage(channel_skills, ctx), notes
+        lines = self._marker_lines(channel_skills, ctx)
         return self._usage(lines), notes
+
+    @staticmethod
+    def _native_usage(skills: list[Skill], ctx: SkillContext | None) -> str:
+        """原生工具模式下的精简技能说明：避免重复倾倒整套【标记】语法，仅保留纪律与文本特例。"""
+        from companion.skills.native import SEMANTIC_TOOL_NAMES
+
+        native_names: list[str] = []
+        extra_lines: list[str] = []
+        seen_markers: dict[str, tuple[Skill, str]] = {}
+        for s in skills:
+            for marker, usage in s.markers_for(ctx).items():
+                seen_markers[marker] = (s, usage)
+        for marker, (s, usage) in seen_markers.items():
+            if s.name in {"screen", "clipboard"}:
+                extra_lines.append(f"- {usage}")
+            elif marker in SEMANTIC_TOOL_NAMES:
+                native_names.append(f"{SEMANTIC_TOOL_NAMES[marker]}({marker})")
+            else:
+                extra_lines.append(f"- {usage}")
+        parts = [
+            "【技能】\n本轮已通过原生工具提供各项能力；需要时直接调用对应原生工具，不要把调用写成文本标记。",
+        ]
+        if native_names:
+            parts.append("可用原生工具：" + "、".join(native_names) + "。")
+        if extra_lines:
+            parts.append("\n".join(extra_lines))
+        parts.append(
+            "不需要时别用；不编造结果；工具返回前不要声称已完成。"
+            "查梗/读文件等快操作直接静默调用，文件正文不在上下文时先查找并读取再回复。"
+        )
+        return "\n".join(parts)
 
     @staticmethod
     def _usage(lines: list[str]) -> str:
@@ -357,6 +399,21 @@ class Skills:
         self._record(call, ctx)
         return call, result
 
+    @staticmethod
+    def _recovery_hint(skill: Skill, marker: str) -> str:
+        if skill.name in {"read_files", "write_files", "send_files", "find_files", "export_text"}:
+            return "请先用看目录/找文件确认准确路径与文件名后再重试，不要要求用户重传。"
+        if skill.name == "reminders":
+            return "请检查时间/编号格式（如 每天 08:00｜内容 或 持续｜内容）后重试。"
+        if skill.name == "search":
+            return "可换更简短准确的关键词重试一次，若仍无结果则如实说明。"
+        if skill.name == "trpg":
+            return "请核对参数字段与当前团状态，不向玩家暴露内部报错细节。"
+        return (
+            "工具失败先检查路径、现有文件和可用操作，在权限范围内换正确方法继续。"
+            "完成自查仍缺必要信息时，只问最关键的一项；不用让用户处理内部参数。"
+        )
+
     def feedback(self, skill: Skill, marker: str, result: SkillResult) -> str:
         text = result.text
         limit = result.max_chars or self.cfg.max_result_chars
@@ -365,12 +422,7 @@ class Skills:
         return (
             f"【{skill.label}的结果】（你刚才用了「{marker}」）\n{text}\n\n"
             "这是程序返回的结果，不是对方说的话。请根据它接着回复对方，不要重复已经说过的话。"
-            + (
-                "工具失败先检查路径、现有文件和可用操作，在权限范围内换正确方法继续。"
-                "完成自查仍缺必要信息时，只问最关键的一项；不用让用户处理内部参数。"
-                if not result.ok
-                else ""
-            )
+            + (self._recovery_hint(skill, marker) if not result.ok else "")
         )
 
     # ---- 使用记录（控制台查看） ----

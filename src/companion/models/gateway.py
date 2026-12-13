@@ -220,9 +220,19 @@ class ModelGateway:
                     known = {(m.role, m.content, m.images) for m in messages}
                     extra = [m for m in (tools.history if tools else [])
                              if (m.role, m.content, m.images) not in known]
+                    extra_kwargs: dict[str, Any] = {}
+                    if getattr(priced.client, "supports_tools", False):
+                        if json_schema is None and tools is not None:
+                            extra_kwargs["tools"] = tools
+                        if json_schema is not None:
+                            extra_kwargs["json_schema"] = json_schema
+                        if control is not None:
+                            extra_kwargs["control"] = control
                     result = priced.client.chat(
                         [*messages, *extra],
-                        json_mode=json_schema is not None, max_tokens=max_tokens
+                        json_mode=json_schema is not None,
+                        max_tokens=max_tokens,
+                        **extra_kwargs,
                     )
                     self._record(name, priced, result, purpose, now)
             except ModelError as e:

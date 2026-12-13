@@ -108,8 +108,15 @@ class TurnRunner:
             if not (m.role == "system" and m.event_id is None)
         ]
 
+        rounds = 0
+        consecutive_failures = 0
+
         def native_result(call: SkillCall, outcome: SkillResult) -> None:
+            nonlocal consecutive_failures
             calls.append(call)
+            consecutive_failures = 0 if outcome.ok else consecutive_failures + 1
+            if outcome.temporary:
+                temporary.extend(outcome.view)
 
         bridge = (
             NativeSkills(c.skills, ctx, native_result)
@@ -119,8 +126,6 @@ class TurnRunner:
         discovery_retry = False
         promise_retry = False
         search_retry = False
-        rounds = 0
-        consecutive_failures = 0
         try:
             while True:
                 rounds += 1
@@ -152,6 +157,7 @@ class TurnRunner:
                         discovery_retry=discovery_retry,
                         promise_retry=promise_retry,
                         search_retry=search_retry,
+                        native_tools=bridge is not None,
                     )
                     if nudge is not None:
                         kind, reminder = nudge
@@ -161,13 +167,14 @@ class TurnRunner:
                             promise_retry = True
                         else:
                             search_retry = True
-                        messages.append(reminder)
+                        assistant_prev = ChatMessage("assistant", result.text)
+                        messages.extend([assistant_prev, reminder])
                         session_messages = (
                             [reminder, *turn_tail]
                             if result.raw.get("session_key") == session_key and session_key
-                            else [*session_prefix_and_history, reminder, *turn_tail]
+                            else [*session_prefix_and_history, assistant_prev, reminder, *turn_tail]
                         )
-                        session_bootstrap.append(reminder)
+                        session_bootstrap.extend([assistant_prev, reminder])
                         continue
                     return result, calls
                 before, skill, marker, arg = found
@@ -222,6 +229,7 @@ class TurnRunner:
         discovery_retry: bool,
         promise_retry: bool,
         search_retry: bool,
+        native_tools: bool = False,
     ) -> tuple[str, ChatMessage] | None:
         if ctx is None:
             return None
@@ -263,13 +271,18 @@ class TurnRunner:
                 and _PACT_CANCEL_ACCEPT_RE.search(reply_text)
             )
             if missed_create or missed_cancel:
+                hint = (
+                    "调用 create_promise / update_promise / cancel_promise 工具写入约定本。"
+                    if native_tools
+                    else "调用【约定】、【修改约定】或【解除约定】写入约定本。"
+                )
                 return (
                     "promise",
                     ChatMessage(
                         "skill",
-                        "你刚才在回复里答应了建立、调整或解除约定，但还没有调用【约定】、"
-                        "【修改约定】或【解除约定】写入约定本。若确实达成了约定或解约，"
-                        "请先调用对应工具再回复；若无需变更约定本，请直接给出回复且不要口头承诺自动执行。",
+                        f"你刚才在回复里答应了建立、调整或解除约定，但还没有{hint}"
+                        "若确实达成了约定或解约，请先调用对应工具再回复；"
+                        "若无需变更约定本，请直接给出回复且不要口头承诺自动执行。",
                     ),
                 )
         if (
@@ -278,12 +291,17 @@ class TurnRunner:
             and not any(c.skill == "search" for c in calls)
             and _UNFULFILLED_SEARCH_RE.search(reply_text)
         ):
+            search_how = (
+                "调用 search_web 工具"
+                if native_tools
+                else "静默调用【搜索：关键词】（标记前不要写过渡语）"
+            )
             return (
                 "search",
                 ChatMessage(
                     "skill",
-                    "你刚才说要去查一下，但还没有调用搜索工具。请立刻静默调用"
-                    "【搜索：关键词】（标记前不要写过渡语），拿到真实结果后再自然回复。",
+                    f"你刚才说要去查一下，但还没有调用搜索工具。请立刻{search_how}，"
+                    "拿到真实结果后再自然回复。",
                 ),
             )
         return None

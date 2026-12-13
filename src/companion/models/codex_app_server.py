@@ -178,8 +178,8 @@ class CodexAppServerBackend(StdioJsonRpcProcess):
             if tools and tools.specs:
                 instructions = instructions.replace(
                     "不要执行命令，不要读写文件。",
-                    "不要执行命令，也不要自行访问本机。文件操作仅能调用本应用提供的 baiying_ "
-                    "原生工具，由程序检查权限。",
+                    "不要执行命令，也不要自行访问本机。文件操作仅能调用本应用提供的原生工具，"
+                    "由程序检查权限。",
                 )
             started = time.perf_counter()
             # 辅助调用没有 key，始终隔离；只有显式的日常聊天才持久化。
@@ -270,8 +270,8 @@ class CodexAppServerBackend(StdioJsonRpcProcess):
                 turn_params["effort"] = self.effort
             if tools and tools.specs:
                 turn_params["input"][0]["text"] += (
-                    "\n\n当前已提供对应的原生工具。需要技能时优先调用原生工具，不要把调用写成"
-                    "文本标记；arg 是参数或路径，写文件正文放 content，其他 content 填空。"
+                    "\n\n当前已提供对应的原生工具。需要技能时优先直接调用原生工具，"
+                    "按工具参数 Schema 传入结构化字段，不要把调用写成文本标记；"
                     "屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
                 )
             if json_schema is not None:

@@ -360,8 +360,8 @@ class AgyBackend(StdioJsonRpcProcess):
             if active_tools is not None:
                 instructions = instructions.replace(
                     "不要执行命令，不要读写文件。",
-                    "不要执行命令，也不要自行访问本机。文件与技能操作仅能调用本应用提供的 "
-                    "baiying_ 原生工具，由程序检查权限；"
+                    "不要执行命令，也不要自行访问本机。文件与技能操作仅能调用本应用提供的"
+                    "原生 MCP 工具，由程序检查权限；"
                     "回复中不要输出本地文件路径或 markdown 链接。",
                 )
             key = (
@@ -451,9 +451,9 @@ class AgyBackend(StdioJsonRpcProcess):
                     prompt_text = render_prompt(selected, json_schema)
                     if active_tools is not None:
                         prompt_text += (
-                            "\n\n当前已提供对应的原生工具（baiying_*）。需要技能时优先调用原生工具，"
-                            "不要把调用写成文本标记；arg 是参数或路径，写文件正文放 content，其他 "
-                            "content 填空。屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
+                            "\n\n当前已提供对应的原生 MCP 工具。需要技能时优先直接调用原生工具，"
+                            "按工具参数 Schema 传入结构化字段，不要把调用写成文本标记；"
+                            "屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
                         )
                     prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
                     for m in selected:

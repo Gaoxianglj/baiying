@@ -386,8 +386,13 @@ class Companion:
         )
         if skill_ctx is not None:
             skill_ctx.query = query
+        use_native = bool(
+            skill_ctx is not None and self.config.models.subscription.native_tools
+        )
         skill_prompt, skill_notes = self.skills.prompt_parts(skill_ctx)
-        session_skill_prompt, session_skill_notes = self.skills.session_prompt_parts(skill_ctx)
+        session_skill_prompt, session_skill_notes = self.skills.session_prompt_parts(
+            skill_ctx, native_tools=use_native
+        )
         bundle = self.context.build(
             person_id=incoming.actor.person_id,
             body=body,

@@ -18,17 +18,11 @@ class Trpg(Skill):
         self.markers = {
             **self.markers,
             "筹备团": (
-                "【筹备团：JSON】白璎直接筹备团。action=准备时可传name、rules规则文件、template表格、"
-                'module模组文件、characters=[{"person":"QQ号","path":"卡文件"}]、scene=已确认开场场景对象、start=true。'
-                "person省略或填self即当前发言人，其他玩家用QQ号。"
-                "角色卡可用带八属性的Markdown表格、逐行数值或JSON；也可直接传card对象，"
-                "其中须有STR/CON/SIZ/DEX/APP/INT/POW/EDU及已核对的skills、items，不能猜数值。"
-                'scene示例={"id":"opening","title":"开场","public":"资料确认的公开描写","actions":[]}。'
-                "多个场景可传scenes=[场景对象,...]及start_scene=开场编号；草案会选定开场，已有进度不重置。"
-                "检查返回绑定、总场景数、总行动数与当前位置，场景列表只显示已到达场景，不代表其他场景未保存。"
-                "可传campaign编号或本聊天唯一团名复用草案。action=绑定角色时传campaign、person、path；"
-                "action=关联资料时传campaign、path、role=rules/template/module；"
-                "action=检查时传campaign。操作由本团KP执行，身份按真实QQ解析，旧团原档保留。"
+                "【筹备团：JSON】建团/绑卡/关联资料/检查草案（由本团KP执行，保留旧档）。"
+                "action=准备可传 name、rules、template、module、characters=[{person,path/card}]、"
+                "scene/scenes+start_scene、start=true、campaign；"
+                "action=绑定角色传 campaign/person/path；action=关联资料传 campaign/path/role；"
+                "action=检查传 campaign。person 省略或填 self 为本人，他人填 QQ 号；card 须含八属性与真实 skills/items，不得猜测数值。"
             ),
         }
 
@@ -76,6 +70,8 @@ class Trpg(Skill):
                         )
                     except SkillError:
                         pass
+            if not joined:
+                return ""
             return "正式团状态以程序记录为准。你可查询此人参与的团：" + str(joined[:5])
         return (
             f"本聊天有活跃团{campaign['id']}，当前状态版本{campaign['version']}。"

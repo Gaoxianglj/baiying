@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+import logging
 import mimetypes
 import time
 from dataclasses import dataclass, field
@@ -12,6 +14,17 @@ from typing import Any
 
 import httpx
 import numpy as np
+
+log = logging.getLogger(__name__)
+
+_TOOL_UNSUPPORTED_HINTS = (
+    "tool",
+    "function",
+    "unsupported",
+    "not support",
+    "invalid_request",
+    "unknown field",
+)
 
 
 class ModelError(RuntimeError):
@@ -59,6 +72,8 @@ class ChatResult:
 
 
 class OpenAICompatClient:
+    supports_tools = True
+
     def __init__(
         self,
         *,
@@ -73,6 +88,7 @@ class OpenAICompatClient:
         self.name = name
         self.model = model
         self.extra_body = extra_body or {}
+        self._tools_supported = True
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         host = httpx.URL(base_url).host or ""
         try:
@@ -89,40 +105,181 @@ class OpenAICompatClient:
     def close(self) -> None:
         self._http.close()
 
+    @staticmethod
+    def _openai_tools(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for s in specs:
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": s["name"],
+                        "description": s.get("description", ""),
+                        "parameters": s.get("inputSchema")
+                        or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+        return out
+
+    @staticmethod
+    def _tool_result_text(result: dict[str, Any]) -> str:
+        parts = [
+            str(item.get("text", ""))
+            for item in result.get("contentItems") or []
+            if item.get("type") == "inputText" and item.get("text")
+        ]
+        return "\n".join(parts) or ("完成" if result.get("success") else "执行失败")
+
     def chat(
         self,
         messages: list[ChatMessage],
         *,
         json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: Any | None = None,
+        control: Any | None = None,
     ) -> ChatResult:
         if not self.model:
             raise ModelError(f"{self.name} 没有配置模型名")
-        body: dict[str, Any] = {
+        payload_messages = [m.to_openai() for m in messages]
+        if json_mode and json_schema is not None:
+            schema_note = (
+                "只输出严格符合以下 JSON Schema 的 JSON 对象：\n"
+                + json.dumps(json_schema, ensure_ascii=False)
+            )
+            payload_messages.append({"role": "system", "content": schema_note})
+
+        use_tools = bool(
+            tools is not None
+            and getattr(tools, "specs", None)
+            and not json_mode
+            and self._tools_supported
+        )
+        openai_tools = self._openai_tools(tools.specs) if use_tools else None
+
+        start = time.perf_counter()
+        total_in = 0
+        total_out = 0
+        last_data: dict[str, Any] = {}
+        max_hops = 12 if use_tools else 1
+
+        for _ in range(max_hops):
+            if control is not None and (
+                control.stopped.is_set()
+                or (control.deadline and time.monotonic() > control.deadline)
+            ):
+                raise ModelError("任务已停止或达到运行时限，不再发起新的模型调用")
+            body: dict[str, Any] = {
+                **self.extra_body,
+                "model": self.model,
+                "messages": payload_messages,
+            }
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            if temperature is not None:
+                body["temperature"] = temperature
+            if max_tokens is not None:
+                body["max_tokens"] = max_tokens
+            if openai_tools:
+                body["tools"] = openai_tools
+                body["tool_choice"] = "auto"
+
+            try:
+                data = self._post("/chat/completions", body)
+            except ModelError as e:
+                if (
+                    openai_tools
+                    and not e.retryable
+                    and ("HTTP 400" in str(e) or "HTTP 422" in str(e))
+                    and any(h in str(e).lower() for h in _TOOL_UNSUPPORTED_HINTS)
+                ):
+                    log.warning("%s 不支持标准 tools 协议，自动回退文本标记模式：%s", self.name, e)
+                    self._tools_supported = False
+                    openai_tools = None
+                    body.pop("tools", None)
+                    body.pop("tool_choice", None)
+                    data = self._post("/chat/completions", body)
+                else:
+                    raise
+
+            last_data = data
+            usage = data.get("usage") or {}
+            total_in += int(usage.get("prompt_tokens") or 0)
+            total_out += int(usage.get("completion_tokens") or 0)
+            try:
+                msg = data["choices"][0]["message"]
+            except (KeyError, IndexError, TypeError) as e:
+                raise ModelError(f"{self.name} 返回格式异常：{str(data)[:200]}") from e
+
+            tool_calls = msg.get("tool_calls") if openai_tools else None
+            if not tool_calls:
+                text = msg.get("content") or ""
+                return ChatResult(
+                    text=text,
+                    backend=self.name,
+                    model=data.get("model") or self.model,
+                    input_tokens=total_in,
+                    output_tokens=total_out,
+                    seconds=time.perf_counter() - start,
+                    raw=last_data,
+                )
+
+            payload_messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tool_calls,
+                }
+            )
+            for tc in tool_calls:
+                cid = str(tc.get("id") or f"tc_{len(payload_messages)}")
+                fn = tc.get("function") or {}
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                try:
+                    parsed = (
+                        json.loads(raw_args)
+                        if isinstance(raw_args, str) and raw_args.strip()
+                        else (raw_args if isinstance(raw_args, dict) else {})
+                    )
+                except json.JSONDecodeError:
+                    parsed = {}
+                res = tools.call(tname, parsed, cid)
+                payload_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": self._tool_result_text(res),
+                    }
+                )
+
+        # 达到多跳工具上限后，不带 tools 再请求一次收尾回复
+        final_body: dict[str, Any] = {
             **self.extra_body,
             "model": self.model,
-            "messages": [m.to_openai() for m in messages],
+            "messages": payload_messages,
         }
-        if json_mode:
-            body["response_format"] = {"type": "json_object"}
         if temperature is not None:
-            body["temperature"] = temperature
+            final_body["temperature"] = temperature
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
-        start = time.perf_counter()
-        data = self._post("/chat/completions", body)
+            final_body["max_tokens"] = max_tokens
+        data = self._post("/chat/completions", final_body)
+        usage = data.get("usage") or {}
+        total_in += int(usage.get("prompt_tokens") or 0)
+        total_out += int(usage.get("completion_tokens") or 0)
         try:
             text = data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as e:
             raise ModelError(f"{self.name} 返回格式异常：{str(data)[:200]}") from e
-        usage = data.get("usage") or {}
         return ChatResult(
             text=text,
             backend=self.name,
             model=data.get("model") or self.model,
-            input_tokens=int(usage.get("prompt_tokens") or 0),
-            output_tokens=int(usage.get("completion_tokens") or 0),
+            input_tokens=total_in,
+            output_tokens=total_out,
             seconds=time.perf_counter() - start,
             raw=data,
         )
