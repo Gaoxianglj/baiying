@@ -199,9 +199,12 @@ class TurnRunner:
                     ),
                 ]
                 session_bootstrap += messages[-2:]
-                # 原生线程已保存它自己的回复与设定，只补交最新技能结果与本轮精简页脚。
+                # 原生线程已保存本轮设定与页脚，中间工具回传只补交最新技能结果与一句极简续答提示。
                 session_messages = (
-                    [*messages[-1:], *turn_tail]
+                    [
+                        *messages[-1:],
+                        ChatMessage("system", "请根据上面的技能结果接着回应，不要重复已说过的话。"),
+                    ]
                     if result.raw.get("session_key") == session_key and session_key
                     else [*session_prefix_and_history, *messages[-2:], *turn_tail]
                 )

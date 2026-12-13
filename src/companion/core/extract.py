@@ -125,10 +125,26 @@ class SessionExtractor:
                     or e.actor.display_name
                     or pid
                 )
-        known: dict[str, Fact] = {}
+        all_known: dict[str, Fact] = {}
+        ordered_known: list[Fact] = []
         for pid in participants:
-            for f in self.index.current_facts(pid):
-                known[f.id] = f
+            pfacts = sorted(
+                self.index.current_facts(pid),
+                key=lambda f: (f.pinned, f.importance, f.valid_from),
+                reverse=True,
+            )
+            for f in pfacts:
+                all_known[f.id] = f
+                ordered_known.append(f)
+        # 限制注入的已知事实上限并使用短编号 F1/F2，节省 token 且便于模型精确引用 supersedes
+        capped_known = ordered_known[:60]
+        short_to_full: dict[str, str] = {}
+        known_lines: list[str] = []
+        for idx, f in enumerate(capped_known, 1):
+            sid = f"F{idx}"
+            short_to_full[sid] = f.id
+            who_label = participants.get(f.subject, f.subject)
+            known_lines.append(f"- {sid}：[{who_label}] {f.statement}（predicate={f.predicate}）")
 
         transcript = "\n".join(
             f"[{ref}] {e.ts.astimezone():%m-%d %H:%M} "
@@ -139,14 +155,7 @@ class SessionExtractor:
             [
                 "参与者（id：名字）：\n"
                 + "\n".join(f"- {pid}：{name}" for pid, name in participants.items()),
-                "已知事实（id：内容）：\n"
-                + (
-                    "\n".join(
-                        f"- {fid}：{f.statement}（predicate={f.predicate}）"
-                        for fid, f in known.items()
-                    )
-                    or "（无）"
-                ),
+                "已知事实（id：内容）：\n" + ("\n".join(known_lines) or "（无）"),
                 "对话：\n" + transcript,
             ]
         )
@@ -158,7 +167,7 @@ class SessionExtractor:
             SCHEMA,
             purpose="extract",
         )
-        return self._validate(data, events, refs, participants, known)
+        return self._validate(data, events, refs, participants, all_known, short_to_full)
 
     def _pid(self, e: Event) -> str:
         pid = e.actor.person_id or ""
@@ -171,6 +180,7 @@ class SessionExtractor:
         refs: dict[str, Event],
         participants: dict[str, str],
         known: dict[str, Fact],
+        short_to_full: dict[str, str] | None = None,
     ) -> Extraction:
         out = Extraction(None)
         ep = data.get("episode")
@@ -200,10 +210,11 @@ class SessionExtractor:
                 out.dropped.append(f"没有出处：{statement}")
                 continue
             supersedes = []
-            for fid in raw.get("supersedes") or []:
+            for raw_fid in raw.get("supersedes") or []:
+                fid = (short_to_full or {}).get(raw_fid, raw_fid)
                 old = known.get(fid)
                 if old is None or old.subject != subject or fid in superseded:
-                    out.dropped.append(f"无效的 supersedes：{fid}")
+                    out.dropped.append(f"无效的 supersedes：{raw_fid}")
                     continue
                 supersedes.append(fid)
                 superseded.add(fid)
