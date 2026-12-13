@@ -69,6 +69,7 @@ class StickerBook:
         self.capacity = capacity
         self._lock = threading.RLock()
         self._items: dict[str, Sticker] = {}
+        self._embed_cache: dict[str, tuple[str, np.ndarray]] = {}
         self._stamp: int | None = None
         self._reload_if_changed()
 
@@ -169,19 +170,60 @@ class StickerBook:
         if not items:
             return None
         same = [s for s in items if s.emotion == emotion or emotion in s.emotion]
-        vecs = None
         if not same and embed is not None:
-            vecs = embed([emotion] + [f"{s.emotion}：{s.description}" for s in items])
-        if vecs is not None:
-            sims = vecs[1:] @ vecs[0]
-            best = int(np.argmax(sims))
-            if float(sims[best]) >= min_similarity:
-                same = [items[best]]
+            best_idx = self._semantic_pick(emotion, items, embed, min_similarity)
+            if best_idx is not None:
+                same = [items[best_idx]]
         if not same:
             return None
         # 见得多的更“通用”，自己用得多的稍微降权，避免总发同一张
         weights = [(1 + s.seen) / (1 + 0.5 * s.used) for s in same]
         return rng.choices(same, weights=weights, k=1)[0]
+
+    def _semantic_pick(
+        self, emotion: str, items: list[Sticker], embed, min_similarity: float
+    ) -> int | None:
+        """按情绪描述向量匹配最相近表情包；已算过的表情向量缓存在内存，避免每次全库重算。"""
+        with self._lock:
+            valid = {s.digest for s in items}
+            for stale in [d for d in self._embed_cache if d not in valid]:
+                self._embed_cache.pop(stale, None)
+            missing: list[tuple[Sticker, str]] = []
+            for s in items:
+                label = f"{s.emotion}：{s.description}"
+                cached = self._embed_cache.get(s.digest)
+                if cached is None or cached[0] != label:
+                    missing.append((s, label))
+        texts_to_embed = [emotion, *(label for _, label in missing)]
+        vecs = embed(texts_to_embed)
+        if vecs is None or len(vecs) != len(texts_to_embed):
+            return None
+        q_vec = vecs[0]
+        with self._lock:
+            for (s, label), v in zip(missing, vecs[1:], strict=True):
+                self._embed_cache[s.digest] = (label, v)
+            item_vecs = [
+                self._embed_cache[s.digest][1]
+                for s in items
+                if s.digest in self._embed_cache
+            ]
+            if len(item_vecs) != len(items):
+                return None
+            matrix = np.vstack(item_vecs)
+        if matrix.shape[1] != q_vec.shape[0]:
+            # 换了 embedding 模型维度变化，清空缓存后按当前模型重算一次
+            with self._lock:
+                self._embed_cache.clear()
+            all_vecs = embed([emotion] + [f"{s.emotion}：{s.description}" for s in items])
+            if all_vecs is None or len(all_vecs) != len(items) + 1:
+                return None
+            q_vec, matrix = all_vecs[0], all_vecs[1:]
+            with self._lock:
+                for s, v in zip(items, matrix, strict=True):
+                    self._embed_cache[s.digest] = (f"{s.emotion}：{s.description}", v)
+        sims = matrix @ q_vec
+        best = int(np.argmax(sims))
+        return best if float(sims[best]) >= min_similarity else None
 
     def mark_used(self, digest: str, now: datetime | None = None) -> None:
         with self._lock:

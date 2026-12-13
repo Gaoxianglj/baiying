@@ -147,17 +147,23 @@ class ImageTools(Skill):
 
 def _album_pdf(paths: list[Path]) -> bytes:
     pages: list[Image.Image] = []
-    for path in paths:
-        try:
-            with Image.open(path) as raw:
-                img = ImageOps.exif_transpose(raw).convert("RGB")
-        except (UnidentifiedImageError, OSError) as e:
-            log.info("图册跳过一张读不了的图（%s）：%s", path.name, e)
-            continue
-        img.thumbnail((ALBUM_SIDE, ALBUM_SIDE))
-        pages.append(img)
-    if not pages:
-        raise SkillError("这个文件夹里的图片都读不了")
-    out = BytesIO()
-    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=150.0, quality=85)
-    return out.getvalue()
+    try:
+        for path in paths:
+            try:
+                with Image.open(path) as raw:
+                    img = ImageOps.exif_transpose(raw).convert("RGB")
+            except (UnidentifiedImageError, OSError) as e:
+                log.info("图册跳过一张读不了的图（%s）：%s", path.name, e)
+                continue
+            img.thumbnail((ALBUM_SIDE, ALBUM_SIDE))
+            pages.append(img)
+        if not pages:
+            raise SkillError("这个文件夹里的图片都读不了")
+        out = BytesIO()
+        pages[0].save(
+            out, "PDF", save_all=True, append_images=pages[1:], resolution=150.0, quality=85
+        )
+        return out.getvalue()
+    finally:
+        for img in pages:
+            img.close()

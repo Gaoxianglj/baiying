@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from collections.abc import Callable
@@ -102,15 +103,21 @@ class PeopleRegistry:
         self.reload()
 
     def _dir_sig(self) -> tuple[tuple[str, int, int], ...]:
-        if not self._layout.people_dir.exists():
+        people_dir = self._layout.people_dir
+        try:
+            with os.scandir(people_dir) as it:
+                sig = []
+                for entry in it:
+                    if not entry.name.endswith(".md"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    sig.append((entry.name, st.st_mtime_ns, st.st_size))
+        except FileNotFoundError:
             return ()
-        sig: list[tuple[str, int, int]] = []
-        for path in sorted(self._layout.people_dir.glob("*.md")):
-            try:
-                st = path.stat()
-            except OSError:
-                continue
-            sig.append((path.name, st.st_mtime_ns, st.st_size))
+        sig.sort()
         return tuple(sig)
 
     def _reload_if_changed(self) -> None:

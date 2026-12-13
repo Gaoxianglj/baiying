@@ -86,7 +86,7 @@ class HybridRetriever:
         if filtered and not scope:
             return []
 
-        vector_ranked, cosines = self._vector_search(query, scope, pool)
+        vector_ranked, cosines, raw_sims = self._vector_search(query, scope, pool)
         base_text_weight = self.text_weight if text_weight is None else text_weight
         # 向量可用时关键词只按 text_weight 参与；向量不可用时全靠关键词
         eff_text_weight = base_text_weight if vector_ranked else 1.0
@@ -111,12 +111,17 @@ class HybridRetriever:
 
         text_set = set(text_ranked)
         out: list[Candidate] = []
+        key_to_idx, sims_arr = raw_sims
         for key, score in sorted(scores.items(), key=lambda kv: kv[1], reverse=True):
             record = (self.index.get_episode(key[1]) if key[0] == "episode"
                       else self.index.get_fact(key[1]))
             if record is None or not self.index.is_public(record):
                 continue
             cos = cosines.get(key)
+            if cos is None and sims_arr is not None:
+                idx = key_to_idx.get(key)
+                if idx is not None:
+                    cos = float(sims_arr[idx])
             if (
                 (eff_text_weight <= 0.0 or key not in text_set)
                 and cos is not None
@@ -132,18 +137,26 @@ class HybridRetriever:
 
     def _vector_search(
         self, query: str, scope: set[Key] | None, pool: int
-    ) -> tuple[list[Key], dict[Key, float]]:
+    ) -> tuple[list[Key], dict[Key, float], tuple[dict[Key, int], np.ndarray | None]]:
         if self.embedder is None or not self.embedder.model:
-            return [], {}
+            return [], {}, ({}, None)
         keys, matrix = self.index.load_vectors(self.embedder.model, scope)
         if not keys:
-            return [], {}
+            return [], {}, ({}, None)
         try:
             q = self.embedder.embed([self.query_instruction + query])[0]
         except ModelError as e:
             log.warning("向量检索不可用，退化为关键词检索：%s", e)
-            return [], {}
+            return [], {}, ({}, None)
         sims = matrix @ q
-        order = np.argsort(-sims)[:pool]
+        n = len(keys)
+        k = min(pool, n)
+        if k < n:
+            top = np.argpartition(-sims, k - 1)[:k]
+            order = top[np.argsort(-sims[top])]
+        else:
+            order = np.argsort(-sims)
         ranked = [keys[i] for i in order]
-        return ranked, {keys[i]: float(sims[i]) for i in range(len(keys))}
+        cosines = {keys[i]: float(sims[i]) for i in order}
+        key_to_idx = {key: i for i, key in enumerate(keys)}
+        return ranked, cosines, (key_to_idx, sims)

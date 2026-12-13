@@ -47,9 +47,15 @@ class Event(BaseModel):
 
 
 class EventLog:
+    """事件日志：附带按月文件解析缓存，避免每轮对话重复全量扫描与反序列化整月 JSONL。"""
+
+    _MAX_CACHED_MONTHS = 2
+
     def __init__(self, events_dir: Path) -> None:
         self._dir = events_dir
         self._lock = threading.RLock()
+        # 文件名 → (mtime_ns, size, list[Event])；最多缓存最近 2 个月，控制内存占用
+        self._month_cache: dict[str, tuple[int, int, list[Event]]] = {}
 
     def file_for(self, ts: datetime) -> Path:
         return self._dir / f"{ts.astimezone(UTC):%Y-%m}.jsonl"
@@ -62,6 +68,14 @@ class EventLog:
             with path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(line)
                 f.flush()
+            cached = self._month_cache.get(path.name)
+            if cached is not None:
+                try:
+                    st = path.stat()
+                    cached[2].append(event)
+                    self._month_cache[path.name] = (st.st_mtime_ns, st.st_size, cached[2])
+                except OSError:
+                    self._month_cache.pop(path.name, None)
         return path
 
     def redact(self, event_ids: set[str]) -> list[Event]:
@@ -85,7 +99,35 @@ class EventLog:
                         kept.append(line)
                 if len(kept) != len(lines):
                     atomic_write_text(path, "".join(kept), newline="")
+                    self._month_cache.pop(path.name, None)
         return removed
+
+    def _load_month(self, path: Path) -> list[Event]:
+        with self._lock:
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                self._month_cache.pop(path.name, None)
+                return []
+            cached = self._month_cache.get(path.name)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return list(cached[2])
+            raw = read_text_retry(path)
+            if not raw:
+                return []
+            parsed: list[Event] = []
+            for lineno, line in enumerate(raw.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    parsed.append(Event.model_validate_json(line))
+                except ValidationError:
+                    log.warning("跳过损坏的事件行 %s:%d", path.name, lineno)
+            if len(self._month_cache) >= self._MAX_CACHED_MONTHS:
+                oldest = min(self._month_cache)
+                self._month_cache.pop(oldest, None)
+            self._month_cache[path.name] = (st.st_mtime_ns, st.st_size, parsed)
+            return list(parsed)
 
     def iter_events(self, since: datetime | None = None,
                     *, include_private: bool = False) -> Iterator[Event]:
@@ -99,18 +141,7 @@ class EventLog:
         for path in paths:
             if since_month is not None and path.stem < since_month:
                 continue
-            with self._lock:
-                raw = read_text_retry(path)
-            if not raw:
-                continue
-            for lineno, line in enumerate(raw.splitlines(), 1):
-                if not line.strip():
-                    continue
-                try:
-                    event = Event.model_validate_json(line)
-                except ValidationError:
-                    log.warning("跳过损坏的事件行 %s:%d", path.name, lineno)
-                    continue
+            for event in self._load_month(path):
                 if since is not None and event.ts < since:
                     continue
                 if not include_private and not public_event(event, policy):

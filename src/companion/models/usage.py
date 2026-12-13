@@ -12,6 +12,8 @@ class UsageLedger:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._cache_stamp: tuple[int, int] | None = None
+        self._cache_totals: dict[tuple[str, str], float] = {}
 
     def record(
         self,
@@ -25,6 +27,8 @@ class UsageLedger:
         now: datetime | None = None,
     ) -> None:
         now = now or datetime.now(UTC)
+        month = now.astimezone(UTC).strftime("%Y-%m")
+        rounded = round(cost_usd, 6)
         line = json.dumps(
             {
                 "ts": now.astimezone(UTC).isoformat(timespec="seconds"),
@@ -32,7 +36,7 @@ class UsageLedger:
                 "model": model,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
-                "cost_usd": round(cost_usd, 6),
+                "cost_usd": rounded,
                 "purpose": purpose,
             },
             ensure_ascii=False,
@@ -41,28 +45,48 @@ class UsageLedger:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(line + "\n")
+            if self._cache_stamp is not None:
+                try:
+                    st = self._path.stat()
+                    key = (backend, month)
+                    self._cache_totals[key] = self._cache_totals.get(key, 0.0) + rounded
+                    self._cache_stamp = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    self._cache_stamp = None
 
     def month_cost(self, backend: str, now: datetime | None = None) -> float:
         month = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y-%m")
         with self._lock:
-            if not self._path.exists():
+            try:
+                st = self._path.stat()
+            except FileNotFoundError:
+                self._cache_stamp = None
+                self._cache_totals.clear()
                 return 0.0
-            total = 0.0
-            with self._path.open(encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    if row.get("backend") == backend and str(row.get("ts", "")).startswith(month):
+            stamp = (st.st_mtime_ns, st.st_size)
+            if self._cache_stamp != stamp:
+                totals: dict[tuple[str, str], float] = {}
+                with self._path.open(encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        b = row.get("backend")
+                        ts = str(row.get("ts", ""))[:7]
+                        if not b or not ts:
+                            continue
                         raw_cost = row.get("cost_usd", 0)
                         try:
-                            total += float(raw_cost if raw_cost is not None else 0)
+                            val = float(raw_cost if raw_cost is not None else 0)
                         except (TypeError, ValueError):
                             continue
-            return total
+                        totals[(str(b), ts)] = totals.get((str(b), ts), 0.0) + val
+                self._cache_totals = totals
+                self._cache_stamp = stamp
+            return self._cache_totals.get((backend, month), 0.0)
 
 
 def estimate_cost(

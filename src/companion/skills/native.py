@@ -85,7 +85,15 @@ class NativeSkills:
                 items.append({"type": "inputImage", "imageUrl":
                               f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()})
             result = {"success": outcome.ok, "contentItems": items}
-            self._done[call_id] = fingerprint, result
+            # 缓存幂等结果时不长期留存大体积 base64 图片，避免后台长任务内存累积
+            cached_items = (
+                [item for item in items if item.get("type") != "inputImage"]
+                if outcome.view
+                else items
+            )
+            if len(self._done) >= 128:
+                self._done.pop(next(iter(self._done)))
+            self._done[call_id] = fingerprint, {"success": outcome.ok, "contentItems": cached_items}
             return result
         except SkillError as e:
             return failed(str(e))

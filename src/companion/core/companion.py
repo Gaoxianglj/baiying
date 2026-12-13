@@ -1505,8 +1505,15 @@ class Companion:
         by_channel: dict[str, list[Event]] = {}
         from companion.trpg.policy import is_fiction, registry
 
-        for e in self.log.iter_events():
-            if is_fiction(e, registry(self.config.data_dir)):
+        reg = registry(self.config.data_dir)
+        since: datetime | None = None
+        if channel is not None:
+            raw_cur = self.index.get_meta(_CURSOR + channel)
+            if raw_cur:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    since = datetime.fromisoformat(json.loads(raw_cur)["ts"]) - timedelta(minutes=1)
+        for e in self.log.iter_events(since=since):
+            if is_fiction(e, reg):
                 continue  # 团状态不抽成现实人物事实；公开团经历仍可跨聊天按来源回忆。
             if channel is not None and e.channel != channel:
                 continue

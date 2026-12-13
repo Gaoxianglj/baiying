@@ -121,6 +121,8 @@ class ChatImages:
                 digests = []
             if not digests:
                 raise SkillError("这张图取不到了（QQ 的图片过一阵子会失效）")
+            if len(self._fetched) >= 256:
+                self._fetched.pop(next(iter(self._fetched)))
             self._fetched[message_id] = digests
         if not 1 <= index <= len(digests):
             raise SkillError(f"这条消息只有 {len(digests)} 张图")

@@ -20,21 +20,44 @@ def registry(data_dir):
 
 
 def load(path):
+    return _load_bundle(path)[0]
+
+
+def _load_bundle(path):
     if not path.exists():
-        return {"paths": [], "hashes": [], "events": []}
+        return _EMPTY_DATA, _EMPTY_SETS
     stamp = path.stat().st_mtime_ns
+    key = str(path)
     with _LOCK:
-        cached = _CACHE.get(str(path))
+        cached = _CACHE.get(key)
         if cached and cached[0] == stamp:
-            return cached[1]
+            return cached[1], cached[2]
         try:
             value = json.loads(path.read_text("utf-8"))
             if not all(isinstance(value.get(k), list) for k in ("paths", "hashes", "events")):
                 raise ValueError("invalid registry")
         except (ValueError, OSError) as error:
             raise SkillError("跑团资料权限清单损坏，暂时拒绝读取以免误公开") from error
-        _CACHE[str(path)] = stamp, value
-        return value
+        sets = _build_sets(value)
+        _CACHE[key] = (stamp, value, sets)
+        return value, sets
+
+
+def _build_sets(value: dict) -> dict[str, frozenset[str]]:
+    events = frozenset(value.get("events") or ())
+    fiction = frozenset(value.get("fiction") or ())
+    return {
+        "paths": frozenset(value.get("paths") or ()),
+        "hashes": frozenset(value.get("hashes") or ()),
+        "events": events,
+        "tasks": frozenset(value.get("tasks") or ()),
+        "fiction": fiction,
+        "hidden_memory": events | fiction,
+    }
+
+
+_EMPTY_DATA = {"paths": [], "hashes": [], "events": []}
+_EMPTY_SETS = _build_sets(_EMPTY_DATA)
 
 
 def protect(path, sources=(), hashes=(), events=(), tasks=(), fiction=()):
@@ -53,17 +76,17 @@ def protect(path, sources=(), hashes=(), events=(), tasks=(), fiction=()):
 
 
 def check_payload(data, policy):
-    info = load(policy)
-    if info["hashes"] and hashlib.sha256(data).hexdigest() in info["hashes"]:
+    _, sets = _load_bundle(policy)
+    if sets["hashes"] and hashlib.sha256(data).hexdigest() in sets["hashes"]:
         raise SkillError("这是KP受保护资料，请使用本团有权限的资料接口")
 
 
 def check_path(path, policy):
-    info = load(policy)
+    _, sets = _load_bundle(policy)
     resolved = path.resolve()
-    if str(resolved).casefold() in info["paths"]:
+    if str(resolved).casefold() in sets["paths"]:
         raise SkillError("这是KP受保护资料，普通文件工具不能读或发")
-    if not info["hashes"] or not resolved.is_file():
+    if not sets["hashes"] or not resolved.is_file():
         return
     stat = resolved.stat()
     key = str(resolved), stat.st_mtime_ns, stat.st_size
@@ -76,7 +99,7 @@ def check_path(path, policy):
             if len(_HASHES) > 2048:
                 _HASHES.clear()
             _HASHES[key] = digest
-    if digest in info["hashes"]:
+    if digest in sets["hashes"]:
         raise SkillError("这个副本属于KP受保护资料，不能通过改名或别的聊天读取")
     if resolved.suffix.lower() == ".zip":
         try:
@@ -92,19 +115,24 @@ def check_path(path, policy):
 
 
 def public_event(event, policy):
-    return (
-        event.meta.get("visibility") not in {"kp", "private", "character"}
-        and not event.meta.get("trpg_secret")
-        and event.id not in load(policy)["events"]
-    )
+    if event.meta.get("visibility") in {"kp", "private", "character"} or event.meta.get(
+        "trpg_secret"
+    ):
+        return False
+    _, sets = _load_bundle(policy)
+    return event.id not in sets["events"]
 
 
 def public_memory(memory, policy):
-    info = load(policy)
-    return not (
-        set(getattr(memory, "event_ids", [])) & (set(info["events"]) | set(info.get("fiction", [])))
-    )
+    _, sets = _load_bundle(policy)
+    hidden = sets["hidden_memory"]
+    if not hidden:
+        return True
+    return not any(eid in hidden for eid in getattr(memory, "event_ids", ()))
 
 
 def is_fiction(event, policy):
-    return bool(event.meta.get("fiction") or event.id in load(policy).get("fiction", []))
+    if event.meta.get("fiction"):
+        return True
+    _, sets = _load_bundle(policy)
+    return event.id in sets["fiction"]

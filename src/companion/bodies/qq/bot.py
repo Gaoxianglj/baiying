@@ -479,8 +479,9 @@ class QQBot:
             await asyncio.sleep(0.1)
 
     async def maintenance_tick(self) -> None:
-        """整理已结束的会话；按睡眠日做日常睡眠/补记；确保今天有安排。"""
+        """整理已结束的会话；按睡眠日做日常睡眠/补记；确保今天有安排；清理过期内存状态。"""
         try:
+            self._prune_caches()
             await self._call(self.c.extract_pending)
             if self.on_daily:
                 sleep_day = day_key(self.now(), self.c.config.sleep.hour)
@@ -503,6 +504,35 @@ class QQBot:
         while True:
             await asyncio.sleep(every)
             await self.maintenance_tick()
+
+    def _prune_caches(self) -> None:
+        """定期清理过期或超量的内存状态字典，防止长期运行内存单调上涨。"""
+        now = self.now()
+        partner_ttl = timedelta(seconds=max(self.cfg.conversation_seconds * 4, 600.0))
+        for ch in list(self._partners):
+            fresh = {
+                uid: ts for uid, ts in self._partners[ch].items() if now - ts <= partner_ttl
+            }
+            if fresh:
+                self._partners[ch] = fresh
+            else:
+                self._partners.pop(ch, None)
+        for ch, (ts, _) in list(self._forget_offers.items()):
+            if now - ts > FORGET_TTL:
+                self._forget_offers.pop(ch, None)
+        for key, (ts, _, _, _) in list(self._trpg_questions.items()):
+            if now - ts > timedelta(hours=1):
+                self._trpg_questions.pop(key, None)
+        while len(self._quote_authors) > 500:
+            self._quote_authors.pop(next(iter(self._quote_authors)))
+        if self._reminder_text or self._reminder_retry:
+            active_ids = {r.id for r in self.c.reminders.pending()}
+            for rid in list(self._reminder_text):
+                if rid not in active_ids:
+                    self._reminder_text.pop(rid, None)
+            for rid in list(self._reminder_retry):
+                if rid not in active_ids:
+                    self._reminder_retry.pop(rid, None)
 
     async def _call(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         loop = asyncio.get_running_loop()
@@ -561,6 +591,8 @@ class QQBot:
         if src.incoming.reply_to and src.incoming.reply_to not in self._sent_ids:
             quoted = await self._get_message(src.incoming.reply_to)
             if quoted:
+                if len(self._quote_authors) >= 500:
+                    self._quote_authors.pop(next(iter(self._quote_authors)))
                 self._quote_authors[src.incoming.reply_to] = str(
                     (quoted.get("sender") or {}).get("user_id") or ""
                 )
@@ -1566,7 +1598,10 @@ class QQBot:
             data = await self.client.call("get_image", {"file": ref.file})
             local = (data or {}).get("file")
             if local and Path(local).is_file():
-                return await asyncio.to_thread(Path(local).read_bytes)
+                p = Path(local)
+                if p.stat().st_size > max_bytes:
+                    raise MediaError(f"图片太大（超过 {max_bytes // 1024} KB）")
+                return await asyncio.to_thread(p.read_bytes)
             url = (data or {}).get("url")
         if not url:
             raise MediaError("拿不到图片地址")

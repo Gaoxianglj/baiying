@@ -117,9 +117,11 @@ class FileInbox:
     def _preview(self, path: Path) -> str:
         if path.suffix.lower() not in TEXT_SUFFIXES or self.cfg.preview_chars <= 0:
             return ""
-        raw = path.read_bytes()
-        whole = len(raw) <= self.cfg.preview_chars * 4
-        text = _decode_start(raw[: self.cfg.preview_chars * 4])
+        limit = self.cfg.preview_chars * 4
+        with path.open("rb") as fh:
+            raw = fh.read(limit + 1)
+        whole = len(raw) <= limit
+        text = _decode_start(raw[:limit])
         if not text:
             return ""
         if len(text) > self.cfg.preview_chars or not whole:

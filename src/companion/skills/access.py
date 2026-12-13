@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
@@ -82,6 +83,12 @@ class FileAccess:
         self.inbox = cfg.inbox if cfg.inbox.is_absolute() else root / cfg.inbox
         self._deny = deny
         self._policy_path = policy_path or root / "data/run/trpg-protected.json"
+        self._inv_lock = threading.Lock()
+        # (channel, private, owner, limit) → (dir_stamps, policy_stamp, files)
+        self._inv_cache: dict[
+            tuple[str, bool, bool, int],
+            tuple[tuple[tuple[str, int], ...], int, list[Path]],
+        ] = {}
 
     # ---- 位置 ----
 
@@ -127,8 +134,18 @@ class FileAccess:
         target, member = split_zip(self.folder(ctx.channel) / path)
         return target.resolve(), member
 
+    def _policy_stamp(self) -> int:
+        try:
+            return self._policy_path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    def _invalidate_inventory(self) -> None:
+        with self._inv_lock:
+            self._inv_cache.clear()
+
     def inventory(self, ctx: SkillContext, *, limit=1500) -> list[Path]:
-        """只枚举当前聊天可读范围，先校验权限，再向模型提供文件名。"""
+        """只枚举当前聊天可读范围，先校验权限，再向模型提供文件名（按目录 mtime 缓存避免重复全盘遍历）。"""
         roots = [self.folder(ctx.channel), self.inbox / channel_folder(ctx.channel)]
         if self.inbox.exists():
             roots += [
@@ -141,13 +158,43 @@ class FileAccess:
                 Path(p) if Path(p).is_absolute() else self.root / p
                 for p in self.cfg.group_read_paths
             ]
+        cache_key = (ctx.channel, ctx.private, ctx.owner, limit)
+        policy_stamp = self._policy_stamp()
+        with self._inv_lock:
+            cached = self._inv_cache.get(cache_key)
+        if cached is not None and cached[1] == policy_stamp:
+            dir_stamps, _, cached_files = cached
+            unchanged = True
+            for d_str, old_mtime in dir_stamps:
+                try:
+                    cur = Path(d_str).stat().st_mtime_ns
+                except OSError:
+                    cur = -1
+                if cur != old_mtime:
+                    unchanged = False
+                    break
+            if unchanged:
+                return list(cached_files)
+
         found = {}
+        scanned_dirs: list[tuple[str, int]] = []
         deadline = time.monotonic() + 1.5
+        completed = True
         for root in roots:
-            if not root.is_dir():
+            try:
+                root_mtime = root.stat().st_mtime_ns if root.is_dir() else -1
+            except OSError:
+                root_mtime = -1
+            scanned_dirs.append((str(root), root_mtime))
+            if root_mtime == -1:
                 continue
             for folder, dirs, names in os.walk(root, followlinks=False):
                 here = Path(folder)
+                if here != root:
+                    try:
+                        scanned_dirs.append((folder, here.stat().st_mtime_ns))
+                    except OSError:
+                        pass
                 dirs[:] = [
                     d
                     for d in dirs
@@ -164,10 +211,20 @@ class FileAccess:
                     except (SkillError, OSError):
                         continue
                     if len(found) >= limit or time.monotonic() > deadline:
-                        return list(found)
-                if time.monotonic() > deadline:
-                    return list(found)
-        return list(found)
+                        completed = False
+                        break
+                if not completed or time.monotonic() > deadline:
+                    completed = False
+                    break
+            if not completed:
+                break
+        result = list(found)
+        if completed:
+            with self._inv_lock:
+                if len(self._inv_cache) >= 64:
+                    self._inv_cache.pop(next(iter(self._inv_cache)))
+                self._inv_cache[cache_key] = (tuple(scanned_dirs), policy_stamp, result)
+        return list(result)
 
     def find(self, query: str, ctx: SkillContext, *, limit=20) -> list[Path]:
         words = query.casefold().split()
@@ -325,8 +382,11 @@ class FileAccess:
                     n += 1
                     continue
                 book.file_write(task_id, fingerprint, {**record, "state": "complete"})
+                self._invalidate_inventory()
                 return candidate
-        return _write_exclusive(path, data)
+        saved = _write_exclusive(path, data)
+        self._invalidate_inventory()
+        return saved
 
     def _target(
         self, target: str, ctx: SkillContext, default_name: str, suffix: str | None

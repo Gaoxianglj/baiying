@@ -47,6 +47,7 @@ CREATE TABLE episodes (
     created_at       TEXT NOT NULL
 );
 CREATE INDEX episodes_time ON episodes (started_at);
+CREATE INDEX episodes_created ON episodes (created_at);
 
 CREATE TABLE episode_people (
     episode_id TEXT NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,
@@ -74,6 +75,7 @@ CREATE TABLE facts (
     channel          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX facts_current ON facts (subject, predicate) WHERE valid_to IS NULL;
+CREATE INDEX facts_created ON facts (created_at);
 
 CREATE VIRTUAL TABLE memory_fts USING fts5 (tokens, kind UNINDEXED, memory_id UNINDEXED);
 
@@ -85,6 +87,7 @@ CREATE TABLE vectors (
     vec       BLOB NOT NULL,                    -- float32，已归一化
     PRIMARY KEY (kind, memory_id)
 );
+CREATE INDEX vectors_model ON vectors (model);
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
@@ -157,6 +160,7 @@ class MemoryIndex:
         self._path = layout.index_path
         self._policy_path = layout.root.parent / "run/trpg-protected.json"
         self._lock = threading.RLock()
+        self._vec_cache: dict[str, tuple[list[tuple[MemoryKind, str]], np.ndarray]] = {}
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -196,15 +200,22 @@ class MemoryIndex:
             )
         else:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(facts)").fetchall()}
-            if "channel" not in cols:
-                with self._tx() as c:
+            with self._tx() as c:
+                if "channel" not in cols:
                     c.execute("ALTER TABLE facts ADD COLUMN channel TEXT NOT NULL DEFAULT ''")
+                c.execute("CREATE INDEX IF NOT EXISTS episodes_created ON episodes (created_at)")
+                c.execute("CREATE INDEX IF NOT EXISTS facts_created ON facts (created_at)")
+                c.execute("CREATE INDEX IF NOT EXISTS vectors_model ON vectors (model)")
+
+    def _invalidate_vectors(self) -> None:
+        self._vec_cache.clear()
 
     def reset(self) -> None:
         """清空派生层，准备从事件日志重建。"""
         with self._tx() as c:
             for table in ("memory_fts", "vectors", "meta", "episode_people", "facts", "episodes"):
                 c.execute(f"DELETE FROM {table}")
+            self._invalidate_vectors()
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -245,6 +256,7 @@ class MemoryIndex:
                 [(ep.id, pid) for pid in dict.fromkeys(ep.participants)],
             )
             self._index_text(c, "episode", ep.id, ep.summary)
+            self._invalidate_vectors()
 
     def get_episode(self, episode_id: str) -> Episode | None:
         with self._lock:
@@ -261,35 +273,50 @@ class MemoryIndex:
                 "WHERE p.person_id = ? ORDER BY e.started_at DESC LIMIT ?",
                 (person_id, limit),
             ).fetchall()
-            episodes = [self._episode(r) for r in rows]
+            episodes = self._episodes(rows)
         return [ep for ep in episodes if self.is_public(ep)]
 
     def set_episode_state(self, episode_id: str, state: EpisodeState) -> None:
         with self._tx() as c:
             c.execute("UPDATE episodes SET state = ? WHERE id = ?", (state, episode_id))
+            self._invalidate_vectors()
+
+    def _episodes(self, rows: list[sqlite3.Row]) -> list[Episode]:
+        """批量加载情景参与人，避免 N+1 SQL 查询。"""
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        by_ep: dict[str, list[str]] = {eid: [] for eid in ids}
+        # SQLite 默认单语句参数上限 999，按批安全查询
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for eid, pid in self._conn.execute(
+                f"SELECT episode_id, person_id FROM episode_people "
+                f"WHERE episode_id IN ({marks}) ORDER BY rowid",
+                chunk,
+            ):
+                by_ep[eid].append(pid)
+        return [
+            Episode(
+                id=row["id"],
+                started_at=_dt(row["started_at"]),
+                ended_at=_dt(row["ended_at"]),
+                body=row["body"],
+                channel=row["channel"],
+                summary=row["summary"],
+                participants=by_ep[row["id"]],
+                event_ids=json.loads(row["event_ids"]),
+                importance=row["importance"],
+                emotion=row["emotion"],
+                state=row["state"],
+                pinned=bool(row["pinned"]),
+            )
+            for row in rows
+        ]
 
     def _episode(self, row: sqlite3.Row) -> Episode:
-        people = [
-            r[0]
-            for r in self._conn.execute(
-                "SELECT person_id FROM episode_people WHERE episode_id = ? ORDER BY rowid",
-                (row["id"],),
-            )
-        ]
-        return Episode(
-            id=row["id"],
-            started_at=_dt(row["started_at"]),
-            ended_at=_dt(row["ended_at"]),
-            body=row["body"],
-            channel=row["channel"],
-            summary=row["summary"],
-            participants=people,
-            event_ids=json.loads(row["event_ids"]),
-            importance=row["importance"],
-            emotion=row["emotion"],
-            state=row["state"],
-            pinned=bool(row["pinned"]),
-        )
+        return self._episodes([row])[0]
 
     # ---- 事实 ----
 
@@ -328,6 +355,7 @@ class MemoryIndex:
                 if not updated:
                     raise MemoryIndexError(f"要取代的事实不存在或已失效：{old_id}")
             self._index_text(c, "fact", fact.id, fact.statement)
+            self._invalidate_vectors()
 
     def get_fact(self, fact_id: str) -> Fact | None:
         with self._lock:
@@ -416,16 +444,16 @@ class MemoryIndex:
     # ---- 向量 ----
 
     def texts_needing_vectors(self, model: str) -> list[tuple[MemoryKind, str, str]]:
-        """还没有用 `model` 算过向量的记忆：(kind, id, 文本)。"""
+        """还没有用 `model` 算过向量的活跃记忆：(kind, id, 文本)（跳过沉睡情景与已失效事实）。"""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT 'episode', e.id, e.summary FROM episodes e "
                 "LEFT JOIN vectors v ON v.kind = 'episode' AND v.memory_id = e.id "
-                "WHERE v.model IS NULL OR v.model != ? "
+                "WHERE e.state != 'dormant' AND (v.model IS NULL OR v.model != ?) "
                 "UNION ALL "
                 "SELECT 'fact', f.id, f.statement FROM facts f "
                 "LEFT JOIN vectors v ON v.kind = 'fact' AND v.memory_id = f.id "
-                "WHERE v.model IS NULL OR v.model != ?",
+                "WHERE f.valid_to IS NULL AND (v.model IS NULL OR v.model != ?)",
                 (model, model),
             ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
@@ -443,27 +471,38 @@ class MemoryIndex:
                     for (kind, mid), vec in zip(items, matrix, strict=True)
                 ],
             )
+            self._invalidate_vectors()
 
     def load_vectors(
         self, model: str, allowed: set[tuple[MemoryKind, str]] | None = None
     ) -> tuple[list[tuple[MemoryKind, str]], np.ndarray]:
-        """可检索记忆（有效事实、未沉睡情景）的向量。`allowed` 进一步限定范围。"""
+        """可检索记忆（有效事实、未沉睡情景）的向量，带内存矩阵缓存。"""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT v.kind, v.memory_id, v.vec FROM vectors v "
-                "LEFT JOIN episodes e ON v.kind = 'episode' AND e.id = v.memory_id "
-                "LEFT JOIN facts f ON v.kind = 'fact' AND f.id = v.memory_id "
-                "WHERE v.model = ? AND ((v.kind = 'episode' AND e.state != 'dormant') "
-                "  OR (v.kind = 'fact' AND f.valid_to IS NULL))",
-                (model,),
-            ).fetchall()
-        keys: list[tuple[MemoryKind, str]] = []
-        vecs: list[np.ndarray] = []
-        for kind, mid, blob in rows:
-            if allowed is None or (kind, mid) in allowed:
-                keys.append((kind, mid))
-                vecs.append(np.frombuffer(blob, dtype=np.float32))
-        return keys, (np.vstack(vecs) if vecs else np.zeros((0, 0), np.float32))
+            cached = self._vec_cache.get(model)
+            if cached is None:
+                rows = self._conn.execute(
+                    "SELECT v.kind, v.memory_id, v.vec FROM vectors v "
+                    "LEFT JOIN episodes e ON v.kind = 'episode' AND e.id = v.memory_id "
+                    "LEFT JOIN facts f ON v.kind = 'fact' AND f.id = v.memory_id "
+                    "WHERE v.model = ? AND ((v.kind = 'episode' AND e.state != 'dormant') "
+                    "  OR (v.kind = 'fact' AND f.valid_to IS NULL))",
+                    (model,),
+                ).fetchall()
+                all_keys: list[tuple[MemoryKind, str]] = []
+                vecs: list[np.ndarray] = []
+                for kind, mid, blob in rows:
+                    all_keys.append((kind, mid))
+                    vecs.append(np.frombuffer(blob, dtype=np.float32))
+                all_matrix = np.vstack(vecs) if vecs else np.zeros((0, 0), np.float32)
+                cached = (all_keys, all_matrix)
+                self._vec_cache[model] = cached
+        all_keys, all_matrix = cached
+        if allowed is None:
+            return list(all_keys), all_matrix
+        idx = [i for i, k in enumerate(all_keys) if k in allowed]
+        if not idx:
+            return [], np.zeros((0, 0), np.float32)
+        return [all_keys[i] for i in idx], all_matrix[idx]
 
     def allowed_keys(
         self,
@@ -540,6 +579,7 @@ class MemoryIndex:
             c.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
             c.execute("DELETE FROM vectors WHERE kind = ? AND memory_id = ?", (kind, memory_id))
             c.execute("DELETE FROM memory_fts WHERE kind = ? AND memory_id = ?", (kind, memory_id))
+            self._invalidate_vectors()
         return list(json.loads(row[0]))
 
     def memories_from_events(self, event_ids: set[str]) -> list[tuple[MemoryKind, str]]:
@@ -559,7 +599,7 @@ class MemoryIndex:
             rows = self._conn.execute(
                 "SELECT * FROM episodes WHERE created_at >= ? ORDER BY started_at", (_iso(since),)
             ).fetchall()
-            episodes = [self._episode(r) for r in rows]
+            episodes = self._episodes(rows)
         return [ep for ep in episodes if self.is_public(ep)]
 
     def episodes_started_since(self, since: datetime) -> list[Episode]:
@@ -567,7 +607,7 @@ class MemoryIndex:
             rows = self._conn.execute(
                 "SELECT * FROM episodes WHERE started_at >= ? ORDER BY started_at", (_iso(since),)
             ).fetchall()
-            episodes = [self._episode(r) for r in rows]
+            episodes = self._episodes(rows)
         return [ep for ep in episodes if self.is_public(ep)]
 
     def facts_created_since(self, since: datetime) -> list[Fact]:
@@ -593,6 +633,8 @@ class MemoryIndex:
                 "WHERE id = ? AND valid_to IS NULL",
                 (_iso(at), new_id, old_id),
             ).rowcount
+            if updated:
+                self._invalidate_vectors()
         if not updated:
             raise MemoryIndexError(f"要取代的事实不存在或已失效：{old_id}")
 
@@ -608,6 +650,21 @@ class MemoryIndex:
                 (new_id, old_id),
             )
             c.execute("DELETE FROM episode_people WHERE person_id = ?", (old_id,))
+            self._invalidate_vectors()
+
+    def person_counts(self) -> tuple[dict[str, int], dict[str, int]]:
+        """轻量统计各人物的有效事实数与情景数（供控制台列表使用，避免全量反序列化对象）。"""
+        with self._lock:
+            fact_rows = self._conn.execute(
+                "SELECT subject, COUNT(*) FROM facts WHERE valid_to IS NULL GROUP BY subject"
+            ).fetchall()
+            ep_rows = self._conn.execute(
+                "SELECT person_id, COUNT(*) FROM episode_people GROUP BY person_id"
+            ).fetchall()
+        return (
+            {str(r[0]): int(r[1]) for r in fact_rows},
+            {str(r[0]): int(r[1]) for r in ep_rows},
+        )
 
     def counts(self) -> dict[str, int]:
         with self._lock:

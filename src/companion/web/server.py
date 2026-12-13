@@ -282,7 +282,7 @@ class ConsoleApp:
         spent = c.gateway.ledger.month_cost("fallback") if c.gateway.ledger else 0.0
         counts = c.index.counts()
         last_sleep = c.index.get_meta("sleep:last")
-        journals = self.journal_list()["entries"]
+        latest_journal = self._latest_journal()
         bot = config.qq.bot_account or ""
         return {
             "persona": config.persona.name,
@@ -306,7 +306,7 @@ class ConsoleApp:
                 "groups": len(config.qq.groups),
                 "owners": len(config.qq.owner_accounts),
             },
-            "latest_journal": journals[0] if journals else None,
+            "latest_journal": latest_journal,
         }
 
     def self_files(self) -> dict[str, Any]:
@@ -377,6 +377,7 @@ class ConsoleApp:
     def people(self) -> dict[str, Any]:
         c = self.companion
         c.people.reload()
+        fact_counts, ep_counts = c.index.person_counts()
         out = []
         for p in c.people.list():
             out.append(
@@ -385,14 +386,14 @@ class ConsoleApp:
                     "names": p.names,
                     "accounts": p.accounts,
                     "familiarity": p.familiarity,
-                    "facts": len(c.index.current_facts(p.person_id)),
-                    "episodes": len(c.index.episodes_with(p.person_id, limit=1000)),
+                    "facts": fact_counts.get(p.person_id, 0),
+                    "episodes": ep_counts.get(p.person_id, 0),
                 }
             )
         out.sort(key=lambda x: x["facts"] + x["episodes"], reverse=True)
         return {
             "people": out,
-            "self_facts": len(c.index.current_facts(SELF_ID)),
+            "self_facts": fact_counts.get(SELF_ID, 0),
             "familiarity_levels": list(FAMILIARITY_LEVELS),
         }
 
@@ -527,6 +528,17 @@ class ConsoleApp:
             "quota_session": None if session is None else {"start_used": session.start_used,
                                                            "count": session.count},
         }  # fmt: skip
+
+    def _latest_journal(self) -> dict[str, str] | None:
+        d = self.companion.layout.journal_dir
+        if not d.exists():
+            return None
+        files = sorted(d.glob("*.md"), reverse=True)
+        if not files:
+            return None
+        p = files[0]
+        text = p.read_text("utf-8").split("\n", 2)[-1].strip()
+        return {"date": p.stem, "preview": text[:80]}
 
     def journal_list(self) -> dict[str, Any]:
         d = self.companion.layout.journal_dir

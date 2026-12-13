@@ -242,6 +242,7 @@ class LexiconBook:
                     for eid in event_ids:
                         if eid and eid not in existing.event_ids:
                             existing.event_ids.append(eid)
+                    del existing.event_ids[:-32]
                 if explicit_explanation:
                     existing.explicit_explanation = True
                 if existing.status == "candidate":
@@ -266,7 +267,7 @@ class LexiconBook:
                 needs_search=needs_search,
                 explicit_explanation=explicit_explanation,
                 examples=_clean_examples(examples or []),
-                event_ids=list(dict.fromkeys(e for e in (event_ids or []) if e)),
+                event_ids=list(dict.fromkeys(e for e in (event_ids or []) if e))[-32:],
                 seen_count=hits,
                 importance=0.55 if explicit_explanation else 0.45,
                 stability_days=_DEFAULT_STABILITY_DAYS,
@@ -346,6 +347,7 @@ class LexiconBook:
                     for eid in event_ids:
                         if eid and eid not in existing.event_ids:
                             existing.event_ids.append(eid)
+                    del existing.event_ids[:-32]
                 existing.stability_days = max(existing.stability_days, _DEFAULT_STABILITY_DAYS)
                 self._save()
                 return existing
@@ -364,7 +366,7 @@ class LexiconBook:
                 needs_search=False,
                 search_urls=list(dict.fromkeys(u for u in (search_urls or []) if u))[:3],
                 examples=_clean_examples(examples or []),
-                event_ids=list(dict.fromkeys(e for e in (event_ids or []) if e)),
+                event_ids=list(dict.fromkeys(e for e in (event_ids or []) if e))[-32:],
                 seen_count=1,
                 importance=0.8 if pinned else 0.55,
                 stability_days=14.0 if pinned else _DEFAULT_STABILITY_DAYS,
@@ -489,20 +491,33 @@ class LexiconBook:
         return deduped
 
     def mark_recalled(self, entry_id: str, now: datetime | None = None) -> None:
+        self.mark_recalled_many([entry_id], now=now)
+
+    def mark_recalled_many(self, entry_ids: list[str], now: datetime | None = None) -> None:
+        """批量更新多条被命中的黑话回忆计数，单次原子落盘，不重编译正则、不重写 Markdown。"""
+        if not entry_ids:
+            return
         now = now or datetime.now(UTC)
+        now_s = _iso(now)
         with self._lock:
             self._reload_if_changed()
-            entry = self._entries.get(entry_id)
-            if entry is None:
-                return
-            entry.recall_count += 1
-            entry.stability_days = forgetting.stability_after_recall(
-                entry.stability_days, entry.importance
-            )
-            entry.last_recalled_at = _iso(now)
-            if entry.status == "faded":
-                entry.status = "active"
-            self._save()
+            changed = False
+            status_changed = False
+            for entry_id in dict.fromkeys(entry_ids):
+                entry = self._entries.get(entry_id)
+                if entry is None:
+                    continue
+                entry.recall_count += 1
+                entry.stability_days = forgetting.stability_after_recall(
+                    entry.stability_days, entry.importance
+                )
+                entry.last_recalled_at = now_s
+                if entry.status == "faded":
+                    entry.status = "active"
+                    status_changed = True
+                changed = True
+            if changed:
+                self._save(rebuild_patterns=False, write_markdown=status_changed)
 
     def decay(self, now: datetime | None = None) -> tuple[int, int]:
         """按艾宾浩斯遗忘曲线更新词条状态，返回（新淡忘数，新沉睡数）。"""
@@ -677,7 +692,7 @@ class LexiconBook:
         self._rebuild_patterns()
         return True
 
-    def _save(self) -> None:
+    def _save(self, *, rebuild_patterns: bool = True, write_markdown: bool = True) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
@@ -691,8 +706,10 @@ class LexiconBook:
             ],
         }
         _atomic_write(self.json_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        _atomic_write(self.markdown_path, self._render_markdown())
-        self._rebuild_patterns()
+        if write_markdown:
+            _atomic_write(self.markdown_path, self._render_markdown())
+        if rebuild_patterns:
+            self._rebuild_patterns()
         self._stamp = self.json_path.stat().st_mtime_ns
 
     def _render_markdown(self) -> str:

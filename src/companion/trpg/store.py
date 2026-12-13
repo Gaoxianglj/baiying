@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +53,24 @@ def dump(value):
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self._init_lock = threading.Lock()
+        self._initialized = False
+
+    def _ensure_ready(self, conn: sqlite3.Connection) -> None:
+        if self._initialized and self.path.exists():
+            return
+        with self._init_lock:
+            if self._initialized and self.path.exists():
+                return
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 15000")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, 2):
+                raise ValueError("跑团数据库版本不兼容，拒绝覆盖")
+            conn.executescript(SCHEMA)
+            if version < 2:
+                conn.execute("PRAGMA user_version=2")
+            self._initialized = True
 
     @contextmanager
     def connect(self, *, write=False):
@@ -59,12 +78,7 @@ class Store:
         conn = sqlite3.connect(self.path, timeout=15)
         conn.row_factory = sqlite3.Row
         try:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2):
-                raise ValueError("跑团数据库版本不兼容，拒绝覆盖")
-            conn.executescript(SCHEMA)
-            if version < 2:
-                conn.execute("PRAGMA user_version=2")
+            self._ensure_ready(conn)
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn

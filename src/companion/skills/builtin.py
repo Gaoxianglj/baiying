@@ -167,18 +167,32 @@ def build_skills(
     access = FileAccess(files, config.root, config.skills.agent.workspace, deny,
                         config.data_dir / "run/trpg-protected.json")
     class _PdfVision:
-        """复用同一个独立视觉网关，避免每识别一页扫描 PDF 都冷启并销毁一次 codex app-server。"""
+        """复用同一个独立视觉网关并在空闲 10 分钟后自动关闭释放子进程内存。"""
+
+        _IDLE_CLOSE_SECONDS = 600.0
 
         def __init__(self) -> None:
             self._lock = threading.Lock()
             self._gateway: ModelGateway | None = None
+            self._idle_timer: threading.Timer | None = None
+
+        def _schedule_idle_close(self) -> None:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+            timer = threading.Timer(self._IDLE_CLOSE_SECONDS, self.close)
+            timer.daemon = True
+            timer.start()
+            self._idle_timer = timer
 
         def __call__(self, image: Path, page: int) -> str:
             with self._lock:
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                    self._idle_timer = None
                 if self._gateway is None:
                     self._gateway = build_gateway(config)
                 try:
-                    return self._gateway.chat(
+                    text = self._gateway.chat(
                         [
                             ChatMessage(
                                 "system",
@@ -195,13 +209,22 @@ def build_skills(
                         purpose="pdf_ocr",
                     ).text
                 except Exception:
-                    self.close()
+                    self._close_locked()
                     raise
+                self._schedule_idle_close()
+                return text
 
-        def close(self) -> None:
+        def _close_locked(self) -> None:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
             gw, self._gateway = self._gateway, None
             if gw is not None:
                 gw.close()
+
+        def close(self) -> None:
+            with self._lock:
+                self._close_locked()
 
     pdf_vision = _PdfVision()
 

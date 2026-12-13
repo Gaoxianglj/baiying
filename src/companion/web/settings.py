@@ -416,15 +416,17 @@ def describe(root: Path) -> list[dict[str, Any]]:
     """每个字段的当前值、默认值与来源。"""
     config = load_config(root)
     layers = _layers(root)
+    current_dump = config.model_dump(mode="json")
+    default_dump = Config().model_dump(mode="json")
     out = []
     for f in FIELDS:
         keys = tuple(f.path.split("."))
-        value = _get(config.model_dump(mode="json"), keys)
+        value = _get(current_dump, keys)
         out.append(
             {
                 **asdict(f),
                 "value": value,
-                "default": _get(Config().model_dump(mode="json"), keys),
+                "default": _get(default_dump, keys),
                 "source": _source(keys, layers),
                 "env_var": _ENV_BY_PATH.get(f.path),
             }

@@ -130,24 +130,45 @@ def sheet_to_gif(
     """
     with Image.open(sheet) as raw:
         img = raw.convert("RGB")
-    # 边界要四舍五入：1254 / 4 = 313.5，直接取整会让后面的格子一格比一格偏
-    xs = [round(i * img.width / grid) for i in range(grid + 1)]
-    ys = [round(i * img.height / grid) for i in range(grid + 1)]
-    frames = [
-        img.crop((xs[c], ys[r], xs[c + 1], ys[r + 1])) for r in range(grid) for c in range(grid)
-    ]
-    size = min(frame.size for frame in frames)
-    scale = min(max_side / max(size), 1.0)
-    size = (max(round(size[0] * scale), 1), max(round(size[1] * scale), 1))
-    frames = [frame.resize(size, Image.Resampling.LANCZOS) for frame in frames]
-    # 所有帧共用一套调色板，不然背景会一帧一帧地闪
-    palette = img.resize((512, 512)).quantize(colors=255, method=Image.Quantize.MEDIANCUT)
-    paletted = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    paletted[0].save(
-        out, "GIF", save_all=True, append_images=paletted[1:], duration=frame_ms, loop=0
-    )
-    return out
+    frames: list[Image.Image] = []
+    resized: list[Image.Image] = []
+    paletted: list[Image.Image] = []
+    palette_src: Image.Image | None = None
+    palette: Image.Image | None = None
+    try:
+        # 边界要四舍五入：1254 / 4 = 313.5，直接取整会让后面的格子一格比一格偏
+        xs = [round(i * img.width / grid) for i in range(grid + 1)]
+        ys = [round(i * img.height / grid) for i in range(grid + 1)]
+        frames = [
+            img.crop((xs[c], ys[r], xs[c + 1], ys[r + 1]))
+            for r in range(grid)
+            for c in range(grid)
+        ]
+        size = min(frame.size for frame in frames)
+        scale = min(max_side / max(size), 1.0)
+        size = (max(round(size[0] * scale), 1), max(round(size[1] * scale), 1))
+        resized = [frame.resize(size, Image.Resampling.LANCZOS) for frame in frames]
+        # 所有帧共用一套调色板，不然背景会一帧一帧地闪
+        palette_src = img.resize((512, 512))
+        palette = palette_src.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
+        paletted = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in resized]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        paletted[0].save(
+            out, "GIF", save_all=True, append_images=paletted[1:], duration=frame_ms, loop=0
+        )
+        return out
+    finally:
+        img.close()
+        for f in frames:
+            f.close()
+        for f in resized:
+            f.close()
+        for f in paletted:
+            f.close()
+        if palette_src is not None:
+            palette_src.close()
+        if palette is not None:
+            palette.close()
 
 
 def image_refs(meta: dict[str, object], content: str) -> list[str]:

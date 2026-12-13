@@ -234,11 +234,32 @@ class ContextAssembler:
         ][: self.cfg.recent_episodes]
         skip = {("fact", f.id) for f in facts} | {("episode", e.id) for e in shared}
         recalled = self._recall(query, now, skip, channel=channel, person_id=person_id)
-        dialogue, openings = self._recent(channel, now, show_image_refs)
+        # 单次扫描近窗事件，复用给最近对话、跨聊天回忆与持久会话同步（3 次扫描合为 1 次）
+        max_window_hours = max(self.cfg.recent_hours, OPENINGS_HOURS, 24)
+        window_events = sorted(
+            (
+                e
+                for e in self.log.iter_events(since=now - timedelta(hours=max_window_hours))
+                if e.kind == "message" and e.ts <= now
+            ),
+            key=lambda e: e.ts,
+        )
+        dialogue, openings = self._recent(channel, now, show_image_refs, events=window_events)
         matched_lexicon = self._match_lexicon(query, dialogue, channel=channel, now=now)
 
         qq_group = body == "qq" and channel.startswith("group:")
-        stable = self._stable(reply_mode, sticker_emotions, extra_sections, qq_group, body == "qq")
+        persona_core = self._persona_core(qq_group=qq_group, on_qq=(body == "qq"))
+        life_sections = (
+            self.life.sections(person_id, channel, now) if self.life is not None else []
+        )
+        stable = self._stable(
+            reply_mode,
+            sticker_emotions,
+            extra_sections,
+            qq_group,
+            body == "qq",
+            persona_core=persona_core,
+        )
         dynamic = self._dynamic(
             person,
             person_id,
@@ -250,10 +271,13 @@ class ContextAssembler:
             matched_lexicon,
             openings,
             now,
+            life_sections=life_sections,
         )
         if dynamic_sections:
             dynamic = "\n\n".join([*dynamic_sections, dynamic])
-        shared_events = self._shared_recent_events(person_id, body, channel, query, now)
+        shared_events = self._shared_recent_events(
+            person_id, body, channel, query, now, events=window_events
+        )
         shared_recent = self._format_shared_recent(shared_events)
         if shared_recent:
             # 时间和当前场合仍在动态提示词最后；不改变长期记忆抽取、检索或游标。
@@ -275,15 +299,16 @@ class ContextAssembler:
             )
         # 原兜底提示词仍按 recent_messages/recent_hours；持久线程另外同步近 24 小时
         # 尚未投递的事件，涵盖群里没叫她的消息和兜底期间超过 20 条的新对话。
+        since_24h = now - timedelta(hours=24)
         recent_events = [
             e
-            for e in self.log.iter_events(since=now - timedelta(hours=24))
-            if e.body == body and e.channel == channel and e.kind == "message" and e.ts <= now
+            for e in window_events
+            if e.ts >= since_24h and e.body == body and e.channel == channel
         ]
         max_sync = max(self.cfg.recent_messages * 2, 120)
         history = [
             self._as_message(e, show_image_refs)
-            for e in sorted(recent_events, key=lambda e: e.ts)[-max_sync:]
+            for e in recent_events[-max_sync:]
         ]
         # 持久线程模块化按槽位与事件号去重：设定/人物/今日安排/技能只在真正变化时补发，
         # 每轮末尾只保留百余字的当前时间、发言人与接话判断。
@@ -310,6 +335,8 @@ class ContextAssembler:
             recalled=recalled,
             matched_lexicon=matched_lexicon,
             now=now,
+            persona_core=persona_core,
+            life_sections=life_sections,
         )
         footer = self._turn_footer(person, person_id, body, channel, reply_mode, reminder, now)
         return ContextBundle(
@@ -332,7 +359,14 @@ class ContextAssembler:
     )
 
     def _shared_recent_events(
-        self, person_id: str, body: str, channel: str, query: str, now: datetime
+        self,
+        person_id: str,
+        body: str,
+        channel: str,
+        query: str,
+        now: datetime,
+        *,
+        events: list[Event] | None = None,
     ) -> list[Event]:
         """未到抽取时间的跨聊天经历也能回忆；严格隔离他人私聊，不把别人的私聊带进群聊或他人私聊。"""
         raw_words = set(index_text(query).split())
@@ -341,14 +375,33 @@ class ContextAssembler:
         person = self.people.get(person_id)
         own_accounts = set(person.accounts.get(body) or []) if person else set()
         in_group = channel.startswith("group:")
+        since_24h = now - timedelta(hours=24)
+        source = (
+            events
+            if events is not None
+            else self.log.iter_events(since=since_24h)
+        )
+        canon_cache: dict[str, str] = {}
         candidates: list[tuple[float, Event]] = []
-        for e in self.log.iter_events(since=now - timedelta(hours=24)):
-            if e.body != body or e.channel == channel or e.ts > now or e.kind != "message":
+        for e in source:
+            if (
+                e.ts < since_24h
+                or e.body != body
+                or e.channel == channel
+                or e.ts > now
+                or e.kind != "message"
+            ):
                 continue
             if e.content.startswith("[") or e.meta.get("file") or e.meta.get("skills"):
                 continue
             pid = e.actor.person_id
-            same = pid is not None and pid != SELF_ID and self.people.canonical(pid) == person_id
+            same = False
+            if pid is not None and pid != SELF_ID:
+                canon = canon_cache.get(pid)
+                if canon is None:
+                    canon = self.people.canonical(pid)
+                    canon_cache[pid] = canon
+                same = canon == person_id
             ev_words = set(index_text(e.content).split())
             overlap = len(raw_words & ev_words)
             if e.channel.startswith("private:"):
@@ -391,10 +444,12 @@ class ContextAssembler:
 
     def mark_recalled(self, bundle: ContextBundle, now: datetime | None = None) -> None:
         for r in bundle.recalled:
-            self.index.mark_recalled(r.kind, r.memory_id, now=now)
-        if self.lexicon is not None:
-            for m in bundle.matched_lexicon:
-                self.lexicon.mark_recalled(m.entry.id, now=now)
+            try:
+                self.index.mark_recalled(r.kind, r.memory_id, now=now)
+            except KeyError:
+                continue
+        if self.lexicon is not None and bundle.matched_lexicon:
+            self.lexicon.mark_recalled_many([m.entry.id for m in bundle.matched_lexicon], now=now)
 
     def _match_lexicon(
         self, query: str, dialogue: list[ChatMessage], *, channel: str, now: datetime
@@ -477,15 +532,27 @@ class ContextAssembler:
         return out[: self.cfg.limit]
 
     def _recent(
-        self, channel: str, now: datetime, show_refs: bool
+        self,
+        channel: str,
+        now: datetime,
+        show_refs: bool,
+        *,
+        events: list[Event] | None = None,
     ) -> tuple[list[ChatMessage], list[str]]:
         """同一频道最近的对话；以及她最近（不分频道）说过的话的开头，用来提醒她换个说法。"""
         since = now - timedelta(hours=self.cfg.recent_hours)
         window = now - timedelta(hours=max(self.cfg.recent_hours, OPENINGS_HOURS))
-        events = sorted(
-            (e for e in self.log.iter_events(since=window) if e.kind == "message" and e.ts <= now),
-            key=lambda e: e.ts,
-        )
+        if events is None:
+            events = sorted(
+                (
+                    e
+                    for e in self.log.iter_events(since=window)
+                    if e.kind == "message" and e.ts <= now
+                ),
+                key=lambda e: e.ts,
+            )
+        else:
+            events = [e for e in events if e.ts >= window]
         dialogue = [e for e in events if e.channel == channel and e.ts >= since]
         dialogue = dialogue[-self.cfg.recent_messages :]
         mine = [
@@ -553,10 +620,14 @@ class ContextAssembler:
         extra_sections: list[str] | None,
         qq_group: bool = False,
         on_qq: bool = False,
+        *,
+        persona_core: str | None = None,
     ) -> str:
         """不常变的部分：放在最前面，供无状态兜底 API 命中前缀缓存。"""
         sections = [
-            self._persona_core(qq_group=qq_group, on_qq=on_qq),
+            persona_core
+            if persona_core is not None
+            else self._persona_core(qq_group=qq_group, on_qq=on_qq),
             _section("要不要接话", _REPLY_RULES.get(reply_mode, _REPLY_RULES["required"])),
             self._sticker_section(sticker_emotions),
             *(extra_sections or []),
@@ -608,10 +679,17 @@ class ContextAssembler:
         recalled: list[Recalled],
         matched_lexicon: list[MatchedLexicon],
         now: datetime,
+        persona_core: str | None = None,
+        life_sections: list[str] | None = None,
     ) -> list[ChatMessage]:
         """构造持久会话的模块化设定段，按内容哈希或事件号增量投递。"""
+        core_text = (
+            persona_core
+            if persona_core is not None
+            else self._persona_core(qq_group=qq_group, on_qq=(body == "qq"))
+        )
         persona_full = (
-            self._persona_core(qq_group=qq_group, on_qq=(body == "qq"))
+            core_text
             + "\n\n"
             + _section(
                 "本轮表达",
@@ -662,7 +740,12 @@ class ContextAssembler:
                 )
             )
         if self.life is not None:
-            for s in self.life.sections(person_id, channel, now):
+            secs = (
+                life_sections
+                if life_sections is not None
+                else self.life.sections(person_id, channel, now)
+            )
+            for s in secs:
                 if s.startswith("【你现在的心情】"):
                     blocks.append(_state_msg("mood", s))
                 else:
@@ -704,6 +787,8 @@ class ContextAssembler:
         matched_lexicon: list[MatchedLexicon],
         openings: list[str],
         now: datetime,
+        *,
+        life_sections: list[str] | None = None,
     ) -> str:
         """随对话者、话题和时间变化的部分：供无状态兜底提示词使用。"""
         who = person.names[0] if person and person.names else person_id
@@ -729,7 +814,11 @@ class ContextAssembler:
                 _section("当前对话涉及的黑话与梗（以听懂为主，不要刻意堆梗）", "\n".join(lines))
             )
         if self.life is not None:
-            sections += self.life.sections(person_id, channel, now)
+            sections += (
+                life_sections
+                if life_sections is not None
+                else self.life.sections(person_id, channel, now)
+            )
         if len(openings) >= 3:
             sections.append(
                 _section(

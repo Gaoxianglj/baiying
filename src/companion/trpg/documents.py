@@ -110,23 +110,22 @@ class Library:
         words = [w.lower() for w in query.split() if w][:8]
         if not words or len(query) > 120:
             raise SkillError("请给出简短检索词")
-        with self.service.store.connect() as conn:
-            rows = conn.execute("SELECT * FROM documents WHERE campaign=?", (cid,)).fetchall()
         role = self.service.role(campaign, ctx)
+        with self.service.store.connect() as conn:
+            if private:
+                rows = conn.execute("SELECT * FROM documents WHERE campaign=?", (cid,)).fetchall()
+            else:
+                clauses = ["visibility='public'"]
+                params: list[object] = [cid]
+                if ctx.private and role in {"kp", "player"}:
+                    clauses.append("visibility='party'")
+                if ctx.private:
+                    clauses.append("(visibility='character' AND owner=?)")
+                    params.append(ctx.person_id)
+                sql = f"SELECT * FROM documents WHERE campaign=? AND ({' OR '.join(clauses)})"
+                rows = conn.execute(sql, params).fetchall()
         ranked = []
         for row in rows:
-            visible = (
-                row["visibility"] == "public"
-                or (ctx.private and role in {"kp", "player"} and row["visibility"] == "party")
-                or (
-                    ctx.private
-                    and row["visibility"] == "character"
-                    and row["owner"] == ctx.person_id
-                )
-                or private
-            )
-            if not visible:
-                continue
             score = sum(row["text"].lower().count(word) for word in words)
             if score:
                 ranked.append((score, dict(row)))
