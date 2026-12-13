@@ -54,7 +54,13 @@ def main(argv: list[str] | None = None) -> int:
     extract.add_argument("--force", action="store_true", help="不等空闲，立刻整理所有未整理的对话")
 
     sub.add_parser("status", help="模型后端状态、本月花费与记忆数量")
-    sub.add_parser("qq", help="连接 NapCat，在 QQ 上运行")
+    qq = sub.add_parser("qq", help="连接 NapCat，在 QQ 上运行")
+    qq.add_argument(
+        "--with-web",
+        action="store_true",
+        help="同时在同一进程内启动本机控制台网页（省去独立控制台进程）",
+    )
+    qq.add_argument("--web-port", type=int, default=8765, help="内嵌控制台端口（默认 8765）")
     web = sub.add_parser("web", help="打开本机控制台网页：查看状态、调整设置、管理记忆")
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
@@ -121,7 +127,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "qq":
             from companion.bodies.qq.runner import run_qq
 
-            return run_qq(config, log_file=args.log_file)
+            return run_qq(
+                config,
+                log_file=args.log_file,
+                with_web=args.with_web,
+                web_port=args.web_port,
+            )
         elif args.command == "sleep":
             from companion.core.companion import Companion
             from companion.core.sleep import Sleeper

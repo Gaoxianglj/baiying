@@ -45,10 +45,18 @@ Response = tuple[int, dict[str, str], bytes]
 class ConsoleApp:
     """与 HTTP 无关的请求处理，方便测试。"""
 
-    def __init__(self, root: Path, token: str, *, companion: Companion | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        token: str,
+        *,
+        companion: Companion | None = None,
+        owns_companion: bool = True,
+    ) -> None:
         self.root = root
         self.token = token
         self._companion = companion
+        self._owns_companion = owns_companion
         self._lock = threading.RLock()  # Companion 不能被多个请求同时使用
         self._limits_at: datetime | None = None
 
@@ -59,7 +67,7 @@ class ConsoleApp:
         return self._companion
 
     def close(self) -> None:
-        if self._companion is not None:
+        if self._owns_companion and self._companion is not None:
             self._companion.close()
 
     # ---- 路由 ----
@@ -589,6 +597,44 @@ def console_token(data_dir: Path, *, rotate: bool = False) -> str:
     token = secrets.token_urlsafe(24)
     path.write_text(token, encoding="utf-8")
     return token
+
+
+class EmbeddedConsole:
+    """在已有 Companion 进程内以守护线程托管控制台，省去独立进程内存开销。"""
+
+    def __init__(
+        self,
+        root: Path,
+        port: int,
+        *,
+        companion: Companion,
+        rotate_token: bool = False,
+    ) -> None:
+        data_dir = companion.config.data_dir
+        self._lock = InstanceLock(run_dir(data_dir) / "web.lock").acquire()
+        try:
+            token = console_token(data_dir, rotate=rotate_token)
+            self.app = ConsoleApp(root, token, companion=companion, owns_companion=False)
+            self.server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(self.app))
+            self.url = f"http://127.0.0.1:{self.server.server_port}/?token={token}"
+            (run_dir(data_dir) / "console_url.txt").write_text(self.url, encoding="utf-8")
+            self._thread = threading.Thread(
+                target=self.server.serve_forever, name="companion-web", daemon=True
+            )
+            self._thread.start()
+        except Exception:
+            self._lock.release()
+            raise
+        log.info("内嵌控制台已启动：http://127.0.0.1:%d/", self.server.server_port)
+
+    def close(self) -> None:
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+            self._thread.join(timeout=5)
+            self.app.close()
+        finally:
+            self._lock.release()
 
 
 def run_web(

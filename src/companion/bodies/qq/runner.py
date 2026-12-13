@@ -55,7 +55,13 @@ def make_daily_runner(
     return daily
 
 
-def run_qq(config: Config, log_file: Path | None = None) -> int:
+def run_qq(
+    config: Config,
+    log_file: Path | None = None,
+    *,
+    with_web: bool = False,
+    web_port: int = 8765,
+) -> int:
     setup_logging(log_file)
     try:
         lock = InstanceLock(run_dir(config.data_dir) / "qq.lock").acquire()
@@ -80,6 +86,14 @@ def run_qq(config: Config, log_file: Path | None = None) -> int:
 
             companion.tasks.interrupt_active()
             companion.trpg.recover_delivery()
+            console = None
+            if with_web:
+                from companion.web.server import EmbeddedConsole
+
+                try:
+                    console = EmbeddedConsole(config.root, web_port, companion=companion)
+                except (AlreadyRunning, OSError) as e:
+                    log.warning("内嵌控制台启动跳过：%s（不影响 QQ 主程序运行）", e)
             bot = QQBot(companion, cfg, on_daily=daily)
             log.info("连接 NapCat：%s（按 Ctrl+C 或运行停止脚本退出）", cfg.ws_url)
             try:
@@ -88,6 +102,8 @@ def run_qq(config: Config, log_file: Path | None = None) -> int:
                 log.info("正在退出……")
             finally:
                 bot.close()
+                if console is not None:
+                    console.close()
                 try:
                     done = companion.extract_pending(force=True)
                     log.info("退出前整理了 %d 段会话", len(done))

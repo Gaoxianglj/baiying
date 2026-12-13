@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('qq', 'web')]
-    [string]$Name
+    [string]$Name,
+    [switch]$WithWeb
 )
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -23,6 +24,8 @@ if (-not $env:CONSOLE_PORT -and (Test-Path $envFile)) {
 }
 $env:PYTHONUNBUFFERED = '1'
 $env:PYTHONIOENCODING = 'utf-8'
+if (-not $env:OPENBLAS_NUM_THREADS) { $env:OPENBLAS_NUM_THREADS = '1' }
+if (-not $env:OMP_NUM_THREADS) { $env:OMP_NUM_THREADS = '1' }
 
 function Write-Log([string]$log, [string]$message) {
     $line = '{0} 守护：{1}' -f (Get-Date -Format 'MM-dd HH:mm:ss'), $message
@@ -32,7 +35,10 @@ function Write-Log([string]$log, [string]$message) {
 while (-not (Test-Path $flag)) {
     $log = Join-Path $logs ('{0}-{1}.log' -f $Name, (Get-Date -Format 'yyyyMMdd'))
     $arguments = @('--log-file', "`"$log`"", $Name)
-    if ($Name -eq 'web') {
+    if ($Name -eq 'qq' -and $WithWeb) {
+        $arguments += '--with-web'
+        if ($env:CONSOLE_PORT) { $arguments += @('--web-port', $env:CONSOLE_PORT) }
+    } elseif ($Name -eq 'web') {
         $arguments += '--no-browser'
         if ($env:CONSOLE_PORT) { $arguments += @('--port', $env:CONSOLE_PORT) }
     }

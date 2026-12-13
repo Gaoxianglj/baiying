@@ -22,4 +22,9 @@ Show '主程序  ' (Alive 'qq') '日志：data\logs\qq-日期.log'
 $url = ''
 $urlFile = Join-Path $run 'console_url.txt'
 if (Test-Path $urlFile) { $url = Get-Content -Path $urlFile -Encoding UTF8 | Select-Object -First 1 }
-Show '控制台  ' (Alive 'web') $url
+$webOk = Alive 'web'
+if (-not $webOk -and $url -match ':(\d+)') {
+    $port = [int]$Matches[1]
+    $webOk = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+}
+Show '控制台  ' $webOk $url

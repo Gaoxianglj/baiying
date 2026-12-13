@@ -225,3 +225,46 @@ def test_post_requires_json(app):
 def test_fact_fixture_unused_guard():
     # Fact 在这里导入是为了确保公开接口没有被改名
     assert Fact.model_fields["pinned"]
+
+
+def test_openblas_threads_default_set():
+    import os
+
+    import companion  # noqa: F401
+
+    assert os.environ.get("OPENBLAS_NUM_THREADS") == "1"
+    assert os.environ.get("OMP_NUM_THREADS") == "1"
+
+
+def test_embedded_console_shares_companion_and_releases_lock(root):
+    import httpx
+
+    from companion.runtime import AlreadyRunning, InstanceLock, run_dir
+    from companion.web.server import EmbeddedConsole
+
+    config = load_config(root)
+    gateway, _ = scripted_gateway(lambda m, j: "好")
+    c = Companion(config, gateway=gateway, embedder=FakeEmbedder())
+    try:
+        console = EmbeddedConsole(root, 0, companion=c)
+        try:
+            url_file = run_dir(c.config.data_dir) / "console_url.txt"
+            assert url_file.read_text("utf-8") == console.url
+            token = console.url.split("token=")[-1]
+            port = console.server.server_port
+            with httpx.Client(cookies={COOKIE: token}, trust_env=False) as client:
+                resp = client.get(f"http://127.0.0.1:{port}/api/overview", timeout=5)
+            assert resp.status_code == 200
+            assert resp.json()["persona"] == "白璎"
+            with pytest.raises(AlreadyRunning):
+                EmbeddedConsole(root, 0, companion=c)
+        finally:
+            console.close()
+
+        with httpx.Client(trust_env=False) as client, pytest.raises(httpx.TransportError):
+            client.get(f"http://127.0.0.1:{port}/api/overview", timeout=1)
+        lock = InstanceLock(run_dir(c.config.data_dir) / "web.lock").acquire()
+        lock.release()
+        assert c.index.counts()["facts"] == 0
+    finally:
+        c.close()

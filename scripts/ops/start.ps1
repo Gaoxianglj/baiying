@@ -56,8 +56,21 @@ Step 'Ollama（记忆检索用的本地向量模型）'
 if (Get-Process -Name 'ollama' -ErrorAction SilentlyContinue) {
     Ok '已在运行'
 } else {
-    $app = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama app.exe'
-    if (Test-Path $app) { Start-Process -FilePath $app } else { Start-Process -FilePath 'ollama' -ArgumentList 'serve' -WindowStyle Hidden }
+    if (-not $env:OLLAMA_KEEP_ALIVE) {
+        $keepAlive = $envs['OLLAMA_KEEP_ALIVE']
+        $env:OLLAMA_KEEP_ALIVE = if ($keepAlive) { $keepAlive } else { '2m' }
+    }
+    $ollamaExe = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
+    if (-not (Test-Path $ollamaExe)) {
+        $cmd = Get-Command 'ollama' -ErrorAction SilentlyContinue
+        if ($cmd) { $ollamaExe = $cmd.Source }
+    }
+    if ($ollamaExe -and (Test-Path $ollamaExe)) {
+        Start-Process -FilePath $ollamaExe -ArgumentList 'serve' -WindowStyle Hidden
+    } else {
+        $app = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama app.exe'
+        if (Test-Path $app) { Start-Process -FilePath $app } else { Start-Process -FilePath 'ollama' -ArgumentList 'serve' -WindowStyle Hidden }
+    }
     Info '已启动，等待就绪……'
 }
 $ready = $false
@@ -116,26 +129,32 @@ if ($napRunning -and $listener -eq 'QQ') {
 }
 
 # ---------- 4. 主程序与控制台 ----------
-function Start-Watchdog([string]$name, [string]$label) {
+function Start-Watchdog([string]$name, [string]$label, [switch]$WithWeb) {
     if (Test-Alive (Join-Path $run "$name.watchdog.pid")) { Ok "$label 已在运行"; return }
-    $script = Join-Path $root 'scripts\ops\service.ps1'
-    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$script`"", '-Name', $name
-    )
+    $pythonw = Join-Path $root '.venv\Scripts\pythonw.exe'
+    $dogScript = Join-Path $root 'scripts\ops\watchdog.py'
+    if ((Test-Path $pythonw) -and (Test-Path $dogScript)) {
+        $dogArgs = @("`"$dogScript`"", '--name', $name)
+        if ($WithWeb) { $dogArgs += '--with-web' }
+        Start-Process -FilePath $pythonw -WindowStyle Hidden -ArgumentList $dogArgs
+    } else {
+        $script = Join-Path $root 'scripts\ops\service.ps1'
+        $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$script`"", '-Name', $name)
+        if ($WithWeb) { $psArgs += '-WithWeb' }
+        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $psArgs
+    }
     Ok "$label 已在后台启动（日志：data\logs\$name-日期.log）"
 }
 
-Step '白璎主程序'
-Start-Watchdog 'qq' '主程序'
-Step '控制台'
+Step '白璎主程序与内嵌控制台'
 $urlFile = Join-Path $run 'console_url.txt'
-$webWasRunning = Test-Alive (Join-Path $run 'web.watchdog.pid')
+$qqWasRunning = Test-Alive (Join-Path $run 'qq.watchdog.pid')
 $t0w = Get-Date
-Start-Watchdog 'web' '控制台'
+Start-Watchdog 'qq' '主程序与内嵌控制台' -WithWeb
 $url = $null
 for ($i = 0; $i -lt 30; $i++) {
     # 新启动时等它写出新地址；本来就在运行时直接读
-    if ((Test-Path $urlFile) -and ($webWasRunning -or (Get-Item $urlFile).LastWriteTime -ge $t0w)) {
+    if ((Test-Path $urlFile) -and ($qqWasRunning -or (Get-Item $urlFile).LastWriteTime -ge $t0w)) {
         $url = (Get-Content -Path $urlFile -Encoding UTF8 | Select-Object -First 1); break
     }
     Start-Sleep -Seconds 1
@@ -144,7 +163,7 @@ if ($url) {
     Ok "控制台地址（可收藏）：$url"
     if (-not $NoBrowser) { Start-Process $url }
 } else {
-    Warn '没拿到控制台地址，请查看 data\logs\web-日期.log'
+    Warn '没拿到控制台地址，请查看 data\logs\qq-日期.log'
 }
 
 Write-Host ''
