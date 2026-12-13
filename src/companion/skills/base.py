@@ -25,11 +25,78 @@ from companion.config import SkillsConfig
 log = logging.getLogger(__name__)
 
 # 【标记：参数】或 [标记:参数]；只写【标记】时参数是 None，只有 bare 的技能才算数。
-# “表情”“心情”留给表情包和心情
+# “表情”“心情”“回应”“语音”“戳一戳”留给表情包、心情与小动作
 MARKER = re.compile(r"[【\[]\s*([^\s【】\[\]：:]{1,6})\s*(?:[：:]\s*(.*?)\s*)?[】\]]", re.DOTALL)
-RESERVED = {"表情", "心情", "回应", "语音"}
+_MARKER_HEAD = re.compile(r"([【\[])\s*([^\s【】\[\]：:]{1,6})\s*(?:([：:])|([】\]]))")
+RESERVED = {"表情", "心情", "回应", "语音", "戳一戳"}
 # 【写文件：路径】后面跟着 <<<内容>>>（内容里可以有任何括号，所以不能放在标记里）
 BLOCK = re.compile(r"\s*<<<[ \t]*\n?(.*)\n?[ \t]*>>>", re.DOTALL)
+
+
+def _iter_markers(text: str) -> list[tuple[int, int, str, str | None]]:
+    """按配对括号扫描文本中的技能标记，避免参数内的 JSON 数组 `[...]` 提前截断。"""
+    out: list[tuple[int, int, str, str | None]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _MARKER_HEAD.search(text, pos)
+        if m is None:
+            break
+        opener = m.group(1)
+        closer = "】" if opener == "【" else "]"
+        name = m.group(2)
+        if m.group(4) is not None:
+            # 无参数形式：【标记】或 [标记]；要求左右括号匹配
+            if m.group(4) != closer:
+                pos = m.start() + 1
+                continue
+            out.append((m.start(), m.end(), name, None))
+            pos = m.end()
+            continue
+        # 带冒号参数形式：【标记：...】或 [标记:...]，支持嵌套括号与字符串引号
+        i = m.end()
+        depth_cjk = 1 if opener == "【" else 0
+        depth_ascii = 1 if opener == "[" else 0
+        in_quote = False
+        escaped = False
+        end_idx = -1
+        while i < n:
+            ch = text[i]
+            if in_quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_quote = False
+                i += 1
+                continue
+            if ch == '"':
+                in_quote = True
+            elif ch == "【":
+                depth_cjk += 1
+            elif ch == "】":
+                if depth_cjk > 0:
+                    depth_cjk -= 1
+                    if opener == "【" and depth_cjk == 0:
+                        end_idx = i
+                        break
+            elif ch == "[":
+                depth_ascii += 1
+            elif ch == "]":
+                if depth_ascii > 0:
+                    depth_ascii -= 1
+                    if opener == "[" and depth_ascii == 0:
+                        end_idx = i
+                        break
+            i += 1
+        if end_idx == -1:
+            pos = m.start() + 1
+            continue
+        arg = text[m.end() : end_idx].strip()
+        out.append((m.start(), end_idx + 1, name, arg))
+        pos = end_idx + 1
+    return out
 
 
 class SkillError(Exception):
@@ -151,6 +218,7 @@ class Skills:
         self.cfg = cfg
         self.usage_path = usage_path
         self.tasks = tasks
+        self._record_lock = threading.Lock()
 
     def close(self) -> None:
         for s in self.all:
@@ -224,29 +292,36 @@ class Skills:
         """找到第一个可用的技能标记，返回（标记前的话，技能，标记，参数）。"""
         avail = self.available(ctx)
         by_marker = {m: s for s in avail for m in (*s.aliases, *s.markers_for(ctx))}
-        for match in MARKER.finditer(text):
-            skill = by_marker.get(match.group(1))
-            if skill is not None and (match.group(2) is not None or skill.bare):
-                arg = (match.group(2) or "").strip()
-                if skill.takes_block and (block := BLOCK.match(text, match.end())):
+        for start, end, name, raw_arg in _iter_markers(text):
+            skill = by_marker.get(name)
+            if skill is not None and (raw_arg is not None or skill.bare):
+                arg = (raw_arg or "").strip()
+                if skill.takes_block and (block := BLOCK.match(text, end)):
                     arg = f"{arg}｜{block.group(1).rstrip()}"
-                return text[: match.start()].strip(), skill, match.group(1), arg
+                return text[:start].strip(), skill, name, arg
         return None
 
     def strip_markers(self, text: str) -> str:
         """去掉没被执行的技能标记（不认识的、不可用的、超过次数的）。"""
         known = {m for s in self.all for m in (*s.markers, *s.aliases)}
         bare = {m for s in self.all if s.bare for m in (*s.markers, *s.aliases)}
-        for marker in (m for s in self.all if s.takes_block for m in s.markers):
-            text = re.sub(rf"[【\[]\s*{marker}\s*[：:][^】\]]*[】\]]{BLOCK.pattern}", "", text,
-                          flags=re.DOTALL)  # fmt: skip
-
-        def is_marker(m: re.Match[str]) -> bool:
-            if m.group(1) not in known or m.group(1) in RESERVED:
-                return False
-            return m.group(2) is not None or m.group(1) in bare
-
-        return MARKER.sub(lambda m: "" if is_marker(m) else m.group(0), text).strip()
+        block_markers = {m for s in self.all if s.takes_block for m in (*s.markers, *s.aliases)}
+        pieces: list[str] = []
+        cursor = 0
+        for start, end, name, raw_arg in _iter_markers(text):
+            if start < cursor:
+                continue
+            if name not in known or name in RESERVED:
+                continue
+            if raw_arg is None and name not in bare:
+                continue
+            pieces.append(text[cursor:start])
+            cut_end = end
+            if name in block_markers and (block := BLOCK.match(text, end)):
+                cut_end = block.end()
+            cursor = cut_end
+        pieces.append(text[cursor:])
+        return "".join(pieces).strip()
 
     def run(
         self, skill: Skill, marker: str, arg: str, ctx: SkillContext
@@ -273,8 +348,6 @@ class Skills:
             result.text += (
                 f"\n任务编号：{task_id}；真实状态：排队中。可用【任务状态：{task_id}】查询。"
             )
-            if hasattr(skill, "cancel"):
-                ctx.stop_event = self.tasks.event(task_id)
         status = "完成" if result.ok else "失败"
         log.info("技能 %s（%s）%s，%.1f 秒", skill.label, arg[:60], status, seconds)
         call = SkillCall(
@@ -314,9 +387,10 @@ class Skills:
             "ok": call.ok,
             "seconds": round(call.seconds, 1),
         }
-        self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.usage_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with self._record_lock:
+            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.usage_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def recent_usage(path: Path, limit: int = 30) -> list[dict[str, object]]:

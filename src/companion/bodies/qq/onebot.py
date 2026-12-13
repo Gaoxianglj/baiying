@@ -14,7 +14,12 @@ from itertools import count
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosed,
+    InvalidHandshake,
+    InvalidStatus,
+    WebSocketException,
+)
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +59,13 @@ class OneBotClient:
                 log.error(
                     "%s 拒绝了连接（HTTP %d）：%s；%.0f 秒后重试", self.url, status, hint, backoff
                 )
-            except (OSError, InvalidHandshake, ConnectionClosed, TimeoutError) as e:
+            except (
+                OSError,
+                InvalidHandshake,
+                ConnectionClosed,
+                WebSocketException,
+                TimeoutError,
+            ) as e:
                 if self._was_connected:
                     backoff = 1.0
                 log.warning("与 NapCat 的连接断开：%s；%.0f 秒后重连", e, backoff)

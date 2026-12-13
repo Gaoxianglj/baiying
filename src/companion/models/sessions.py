@@ -14,6 +14,8 @@ class ChatSessions:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.execute("PRAGMA foreign_keys = ON")
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA busy_timeout = 5000")
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS sessions (
                 key TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
@@ -39,7 +41,9 @@ class ChatSessions:
     def put(self, key: str, thread_id: str, policy: str) -> None:
         with self._lock, self._db:
             self._db.execute(
-                "INSERT INTO sessions(key, thread_id, policy) VALUES (?, ?, ?)",
+                "INSERT INTO sessions(key, thread_id, policy, pending) VALUES (?, ?, ?, 0) "
+                "ON CONFLICT(key) DO UPDATE SET thread_id = excluded.thread_id, "
+                "policy = excluded.policy, pending = 0",
                 (key, thread_id, policy),
             )
 
@@ -61,9 +65,10 @@ class ChatSessions:
             for eid in event_ids:
                 if eid.startswith("state@") and "=" in eid:
                     prefix = eid.split("=", 1)[0] + "="
+                    prefix_end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
                     self._db.execute(
-                        "DELETE FROM seen WHERE key = ? AND substr(event_id, 1, ?) = ?",
-                        (key, len(prefix), prefix),
+                        "DELETE FROM seen WHERE key = ? AND event_id >= ? AND event_id < ?",
+                        (key, prefix, prefix_end),
                     )
             self._db.executemany(
                 "INSERT OR IGNORE INTO seen(key, event_id) VALUES (?, ?)",
@@ -82,6 +87,11 @@ class ChatSessions:
                 [(tid, reason) for tid in ids],
             )
             self._db.execute("DELETE FROM sessions" + where, params)
+            # 控制 retired 表规模，仅保留最近 2000 条记录，避免长期运行无限膨胀
+            self._db.execute(
+                "DELETE FROM retired WHERE rowid NOT IN "
+                "(SELECT rowid FROM retired ORDER BY rowid DESC LIMIT 2000)"
+            )
             return ids
 
     def close(self) -> None:

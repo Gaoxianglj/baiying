@@ -18,7 +18,10 @@ def parse_card(text):
     """读取明确的JSON或人物卡Markdown数值；不推测未登记装备、伤势与配点。"""
     block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
     if block or text.lstrip().startswith("{"):
-        value = json.loads(block[1] if block else text)
+        try:
+            value = json.loads(block[1] if block else text)
+        except json.JSONDecodeError as error:
+            raise SkillError("角色卡JSON格式有误，请检查语法") from error
         if not isinstance(value, dict):
             raise SkillError("角色卡JSON须为对象")
         card = value.get("card", value)
@@ -237,7 +240,7 @@ class Setup:
             "当前发言人",
         }:
             who = ctx.person_id
-        if who.isdigit() and ctx.body == "qq":
+        if who.isascii() and who.isdigit() and ctx.body == "qq":
             if self.c.person_resolver is None:
                 raise SkillError("当前入口未连接QQ身份解析器")
             who = self.c.person_resolver(who)

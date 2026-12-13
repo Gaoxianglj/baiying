@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from companion.fs import atomic_write_text
 from companion.life import day_key, day_start
 from companion.memory import forgetting
 from companion.memory.index import Episode, Fact
@@ -26,7 +27,6 @@ from companion.memory.people import (
     FAMILIARITY_LEVELS,
     SELF_ID,
     Person,
-    dump_person,
     familiarity_rank,
 )
 from companion.models.openai_compat import ChatMessage, ModelError
@@ -491,10 +491,14 @@ class Sleeper:
     def _forget(self, now: datetime) -> tuple[int, int]:
         faded = dormant = 0
         for eid in self.c.index.episode_ids(("vivid", "faded")):
-            strength = self.c.index.strength("episode", eid)
+            try:
+                strength = self.c.index.strength("episode", eid)
+            except KeyError:
+                continue
             r = strength.retrievability(now)
             ep = self.c.index.get_episode(eid)
-            assert ep is not None
+            if ep is None:
+                continue
             if r < forgetting.DORMANT_BELOW:
                 self.c.index.set_episode_state(eid, "dormant")
                 dormant += 1
@@ -520,7 +524,8 @@ class Sleeper:
                 )
         merged = 0
         for group in by_subject.values():
-            group.sort(key=lambda x: x[0].valid_from)
+            # 钉住的事实优先保留（放在后面作为取代者），防止普通自动抽取覆盖 /记住 的内容
+            group.sort(key=lambda x: (x[0].pinned, x[0].valid_from))
             alive = [True] * len(group)
             for i in range(len(group)):
                 for j in range(i + 1, len(group)):
@@ -574,10 +579,8 @@ class Sleeper:
                 # 若本节原有内容非空，而本次校验后整个小节被清空，保留原有条目防误抹除
                 merged[sec] = updated.get(sec) or existing_map.get(sec, [])
         header = render_template("person.md", display_name=who).split("## ")[0].rstrip()
-        person.body = header + "\n\n" + _render_sections(merged) + "\n"
-        path = self.c.layout.person_path(canonical_id)
-        path.write_text(dump_person(person), encoding="utf-8", newline="\n")
-        self.c.people.reload()
+        new_body = header + "\n\n" + _render_sections(merged) + "\n"
+        self.c.people.update_profile(canonical_id, body=new_body)
         return True
 
     def _reflect_self(self, since: datetime) -> bool:
@@ -601,7 +604,7 @@ class Sleeper:
         new_text = header + "\n\n" + _render_sections(sections) + "\n"
         if new_text == current:
             return False
-        identity_path.write_text(new_text, encoding="utf-8", newline="\n")
+        atomic_write_text(identity_path, new_text)
         return True
 
     def _reflect_preferences(self, since: datetime) -> bool:
@@ -629,7 +632,7 @@ class Sleeper:
         new_text = header + "\n\n" + _render_sections(sections) + "\n"
         if new_text == current:
             return False
-        pref_path.write_text(new_text, encoding="utf-8", newline="\n")
+        atomic_write_text(pref_path, new_text)
         return True
 
     def _reflect_style(self, since: datetime) -> bool:
@@ -657,7 +660,7 @@ class Sleeper:
         new_text = header + "\n\n" + _render_sections(sections) + "\n"
         if new_text == current:
             return False
-        style_path.write_text(new_text, encoding="utf-8", newline="\n")
+        atomic_write_text(style_path, new_text)
         return True
 
     def _reflect_people_weekly(
@@ -782,14 +785,11 @@ class Sleeper:
         if new_fam == person.familiarity and new_lines == old_lines:
             return False
 
-        person.familiarity = new_fam
         merged = {sec: existing_map.get(sec, []) for sec in ALL_PERSON_SECTIONS}
         merged[PERSON_STYLE_SECTION] = new_lines
         header = render_template("person.md", display_name=who).split("## ")[0].rstrip()
-        person.body = header + "\n\n" + _render_sections(merged) + "\n"
-        self.c.layout.person_path(pid).write_text(
-            dump_person(person), encoding="utf-8", newline="\n"
-        )
+        new_body = header + "\n\n" + _render_sections(merged) + "\n"
+        self.c.people.update_profile(pid, body=new_body, familiarity=new_fam)
         return True
 
     def _self_memories(self, since: datetime) -> list[tuple[str, str]]:
@@ -841,10 +841,10 @@ class Sleeper:
         text = result.text.strip()
         path = self.c.layout.journal_dir / f"{key}.md"
         if path.exists():  # 这一天已经写过（如手动整理过一次）：接在后面，不覆盖
-            with path.open("a", encoding="utf-8", newline="\n") as f:
-                f.write(f"\n（{now.astimezone():%H:%M} 补记）\n\n{text}\n")
+            existing = path.read_text("utf-8")
+            atomic_write_text(path, f"{existing}\n（{now.astimezone():%H:%M} 补记）\n\n{text}\n")
         else:
-            path.write_text(f"# {key}\n\n{text}\n", encoding="utf-8", newline="\n")
+            atomic_write_text(path, f"# {key}\n\n{text}\n")
         return str(path)
 
     def _ask(self, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -872,6 +872,10 @@ def _validated(
 ) -> dict[str, list[str]]:
     """只留下有出处、或原本就在档案里的条目；出处写成〔编号〕附在句末。"""
     known = {mid[:8] for mid, _ in memories}
+    existing_items = {
+        line for lines in parse_markdown_sections(existing).values() for line in lines
+    }
+    existing_plain = {_strip_sources(line) for line in existing_items}
     out: dict[str, list[str]] = {}
     for name in names:
         lines: list[str] = []
@@ -882,7 +886,7 @@ def _validated(
             if not text:
                 continue
             sources = [s for s in item.get("sources") or [] if s in known]
-            if text in existing or _strip_sources(text) in existing:
+            if text in existing_items or _strip_sources(text) in existing_plain:
                 lines.append(text)  # 原样保留的旧条目
             elif len(set(sources)) >= min_sources:
                 lines.append(f"{_strip_sources(text)}〔{'、'.join(dict.fromkeys(sources))}〕")

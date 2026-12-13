@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 from companion.config import load_config
 from companion.core.companion import Companion
 from companion.core.sleep import PERSON_STYLE_SECTION, parse_markdown_sections
+from companion.fs import atomic_write_text
 from companion.life import slot_of
 from companion.life.activities import QuotaSession
 from companion.life.core import QUOTA_META
@@ -57,13 +58,14 @@ class ConsoleApp:
         self.token = token
         self._companion = companion
         self._owns_companion = owns_companion
-        self._lock = threading.RLock()  # Companion 不能被多个请求同时使用
+        self._lock = companion.lock if companion is not None else threading.RLock()
         self._limits_at: datetime | None = None
 
     @property
     def companion(self) -> Companion:
         if self._companion is None:
             self._companion = Companion(load_config(self.root))
+            self._lock = self._companion.lock
         return self._companion
 
     def close(self) -> None:
@@ -255,7 +257,7 @@ class ConsoleApp:
         )
         now = datetime.now(UTC)
         if rate_sub is not None and (
-            refresh or self._limits_at is None or (now - self._limits_at).seconds > 60
+            refresh or self._limits_at is None or (now - self._limits_at).total_seconds() > 60
         ):
             try:
                 rate_sub.read_rate_limits()
@@ -352,7 +354,7 @@ class ConsoleApp:
             raise ValueError(empty_error)
         c = self.companion
         path = c.layout.self_dir / filename
-        path.write_text(text.replace("\r\n", "\n").rstrip() + "\n", encoding="utf-8", newline="\n")
+        atomic_write_text(path, text.replace("\r\n", "\n").rstrip() + "\n")
         c.rotate_chat_sessions(f"console-edit:{filename}")
         committed = commit_memory(c.layout, c.name, commit_msg)
         return {"saved": True, "committed": committed}
@@ -475,7 +477,7 @@ class ConsoleApp:
                 for s in c.skills.all
             ],
             "recent": recent_usage(c.config.data_dir / "skills.jsonl"),
-            "tasks": list(c.tasks._load().values()),
+            "tasks": c.tasks.all_tasks(),
         }
 
     def today(self) -> dict[str, Any]:
@@ -558,13 +560,30 @@ display:grid;place-items:center;height:100vh;margin:0"><div style="text-align:ce
 <div style="font-size:40px">🔒</div><p>请使用 <code>companion web</code> 启动时打印的链接打开控制台。</p></div>"""
 
 
+_MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
 def make_handler(app: ConsoleApp) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def _serve(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
-            headers = {k.lower(): v for k, v in self.headers.items()}
-            status, extra, payload = app.handle(method, self.path, headers, body)
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                status, extra, payload = _json({"error": "Content-Length 不合法"}, HTTPStatus.BAD_REQUEST)
+            else:
+                if length < 0:
+                    status, extra, payload = _json(
+                        {"error": "Content-Length 不能为负数"}, HTTPStatus.BAD_REQUEST
+                    )
+                elif length > _MAX_HTTP_BODY_BYTES:
+                    status, extra, payload = _json(
+                        {"error": "请求体过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+                    )
+                else:
+                    body = self.rfile.read(length) if length else b""
+                    headers = {k.lower(): v for k, v in self.headers.items()}
+                    status, extra, payload = app.handle(method, self.path, headers, body)
             self.send_response(status)
             for k, v in extra.items():
                 self.send_header(k, v)

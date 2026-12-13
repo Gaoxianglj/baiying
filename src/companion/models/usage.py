@@ -44,18 +44,25 @@ class UsageLedger:
 
     def month_cost(self, backend: str, now: datetime | None = None) -> float:
         month = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y-%m")
-        if not self._path.exists():
-            return 0.0
-        total = 0.0
-        with self._path.open(encoding="utf-8") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if row.get("backend") == backend and str(row.get("ts", "")).startswith(month):
-                    total += float(row.get("cost_usd", 0))
-        return total
+        with self._lock:
+            if not self._path.exists():
+                return 0.0
+            total = 0.0
+            with self._path.open(encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    if row.get("backend") == backend and str(row.get("ts", "")).startswith(month):
+                        raw_cost = row.get("cost_usd", 0)
+                        try:
+                            total += float(raw_cost if raw_cost is not None else 0)
+                        except (TypeError, ValueError):
+                            continue
+            return total
 
 
 def estimate_cost(

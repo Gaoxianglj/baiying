@@ -876,8 +876,11 @@ class Service:
             restored["known"] = list(dict.fromkeys(restored["known"] + state["known"]))
             campaign["state"] = restored
             conn.execute(
-                "UPDATE checks SET status='invalid' WHERE campaign=? AND status='ready'", (cid,)
+                "UPDATE checks SET status='invalid' "
+                "WHERE campaign=? AND status IN ('ready','rolled')",
+                (cid,),
             )
+            conn.execute("DELETE FROM host_prompts WHERE campaign=?", (cid,))
             return "已追加回滚事件；原骰点、历史和已公开线索仍保留。"
         raise SkillError("未知团务操作，请用 /团 帮助")
 
@@ -1283,7 +1286,8 @@ class Service:
                     if target["HP"] * 2 >= target["HP_MAX"] or rules.RANK[result["level"]] >= 3:
                         target["conditions"] = [v for v in target["conditions"] if v != "重伤"]
                     result.update(healed=amount, target_HP=target["HP"])
-                target["version"] += 1
+                if spec["target"] != spec["card"]:
+                    target["version"] += 1
             elif spec["kind"] == "dying":
                 if not passed and "死亡" not in card["conditions"]:
                     card["conditions"].append("死亡")
@@ -1426,6 +1430,10 @@ class Service:
         conn.execute(
             "UPDATE checks SET status='applied',result=? WHERE id=?", (dump(result), row["id"])
         )
+        if result.get("record_id"):
+            conn.execute(
+                "UPDATE rolls SET data=? WHERE id=?", (dump(result), result["record_id"])
+            )
         message = "原骰点保留，结果已提交：\n" + dump(self._public_result(result))
         followup = self._scene_sanity(
             conn,

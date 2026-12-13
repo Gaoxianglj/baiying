@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 from PIL import Image, UnidentifiedImageError
 
+from companion.fs import atomic_write_bytes
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ChatMessage
 
@@ -44,7 +45,8 @@ _SUFFIXES = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif", "WEBP": ".webp", "BMP
 def image_suffix(data: bytes) -> str:
     """这段字节实际是什么图片格式（看内容，不信文件名）；不是图片就抛 MediaError。"""
     try:
-        return _SUFFIXES.get(Image.open(io.BytesIO(data)).format or "", ".png")
+        with Image.open(io.BytesIO(data)) as img:
+            return _SUFFIXES.get(img.format or "", ".png")
     except (UnidentifiedImageError, OSError) as e:
         raise MediaError(f"无法识别的图片格式：{e}") from e
 
@@ -68,30 +70,38 @@ class MediaStore:
 
     def original_for(self, digest: str) -> Path | None:
         """原图；以前存的图没留原图，就是 None。"""
-        return next(iter(sorted(self.root.glob(f"{digest}.orig.*"))), None)
+        paths = sorted(self.root.glob(f"{digest}.orig.*"))
+        return next((p for p in paths if p.suffix != ".tmp"), None)
 
     def save(self, data: bytes) -> StoredImage:
         if len(data) > self.max_bytes:
             raise MediaError(f"图片太大（{len(data) // 1024} KB）")
         digest = hashlib.sha256(data).hexdigest()[:20]
         path = self.path_for(digest)
+        detected_format: str | None = None
         if not path.exists():
             try:
-                img = Image.open(io.BytesIO(data))
-                img.seek(0)  # 动图只取第一帧
-                img = img.convert("RGB")
+                with Image.open(io.BytesIO(data)) as raw:
+                    detected_format = raw.format
+                    raw.seek(0)  # 动图只取第一帧
+                    img = raw.convert("RGB")
             except (UnidentifiedImageError, OSError, EOFError) as e:
                 raise MediaError(f"无法识别的图片格式：{e}") from e
-            img.thumbnail((self.max_side, self.max_side))
-            self.root.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            img.save(tmp, "JPEG", quality=88)
-            tmp.replace(path)
+            try:
+                img.thumbnail((self.max_side, self.max_side))
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=88)
+            finally:
+                img.close()
+            atomic_write_bytes(path, buf.getvalue())
         if self.keep_originals and self.original_for(digest) is None:
-            original = self.root / f"{digest}.orig{image_suffix(data)}"
-            tmp = original.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(original)
+            suffix = (
+                _SUFFIXES.get(detected_format or "", ".png")
+                if detected_format is not None
+                else image_suffix(data)
+            )
+            original = self.root / f"{digest}.orig{suffix}"
+            atomic_write_bytes(original, data)
         return StoredImage(digest, path)
 
     def delete(self, digest: str) -> bool:

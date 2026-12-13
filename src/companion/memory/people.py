@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import threading
-import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import yaml
 
+from companion.fs import atomic_write_text, read_text_retry
 from companion.memory.layout import MemoryLayout, render_template
 
 SELF_ID = "self"  # 伙伴自己
@@ -86,12 +87,18 @@ def dump_person(person: Person) -> str:
 
 
 class PeopleRegistry:
-    def __init__(self, layout: MemoryLayout) -> None:
+    def __init__(
+        self,
+        layout: MemoryLayout,
+        *,
+        on_merge: Callable[[str, str], None] | None = None,
+    ) -> None:
         self._layout = layout
         self._lock = threading.RLock()
         self._people: dict[str, Person] = {}
         self._index: dict[tuple[str, str], str] = {}
         self._sig: tuple[tuple[str, int, int], ...] = ()
+        self.on_merge = on_merge
         self.reload()
 
     def _dir_sig(self) -> tuple[tuple[str, int, int], ...]:
@@ -116,7 +123,7 @@ class PeopleRegistry:
             sig: list[tuple[str, int, int]] = []
             if self._layout.people_dir.exists():
                 for path in sorted(self._layout.people_dir.glob("*.md")):
-                    text = _read_text_retry(path)
+                    text = read_text_retry(path)
                     if text is None:
                         continue
                     person = parse_person(text)
@@ -188,6 +195,7 @@ class PeopleRegistry:
 
     def bind(self, platform: str, account: str, person_id: str) -> None:
         """把账号绑到某人（显式确认）。原持有者若因此没有任何账号，就并入目标。"""
+        merged_from: str | None = None
         with self._lock:
             self._reload_if_changed()
             target = self._people.get(person_id)
@@ -203,6 +211,7 @@ class PeopleRegistry:
                     del previous.accounts[platform]
                 if not previous.accounts:
                     previous.merged_into = person_id
+                    merged_from = previous_id
                     target.names.extend(n for n in previous.names if n not in target.names)
                     if familiarity_rank(previous.familiarity) > familiarity_rank(
                         target.familiarity
@@ -212,18 +221,38 @@ class PeopleRegistry:
             target.accounts.setdefault(platform, []).append(account)
             self._save(target)
             self._rebuild_index()
+        if merged_from is not None and self.on_merge is not None:
+            self.on_merge(merged_from, person_id)
 
     def set_familiarity(self, person_id: str, familiarity: str) -> Person:
-        if familiarity not in FAMILIARITY_LEVELS:
+        return self.update_profile(person_id, familiarity=familiarity)
+
+    def update_profile(
+        self,
+        person_id: str,
+        *,
+        body: str | None = None,
+        familiarity: str | None = None,
+    ) -> Person:
+        """受锁、原子地更新人物档案正文和/或熟络度，避免跨线程原地修改。"""
+        if familiarity is not None and familiarity not in FAMILIARITY_LEVELS:
             raise PeopleError(f"熟络度只能是 {'/'.join(FAMILIARITY_LEVELS)}：{familiarity}")
         with self._lock:
             self._reload_if_changed()
             target = self._people.get(self._canonical_locked(person_id))
             if target is None or target.merged_into:
                 raise PeopleError(f"没有这个人：{person_id}")
-            target.familiarity = familiarity
-            self._save(target)
-            return target
+            updated = Person(
+                person_id=target.person_id,
+                names=list(target.names),
+                accounts={k: list(v) for k, v in target.accounts.items()},
+                familiarity=familiarity if familiarity is not None else target.familiarity,
+                merged_into=target.merged_into,
+                created_at=target.created_at,
+                body=body if body is not None else target.body,
+            )
+            self._save(updated)
+            return updated
 
     def _new_person(self, person_id: str | None, name: str) -> Person:
         if person_id is None:
@@ -244,13 +273,7 @@ class PeopleRegistry:
     def _save(self, person: Person) -> None:
         self._layout.people_dir.mkdir(parents=True, exist_ok=True)
         path = self._layout.person_path(person.person_id)
-        tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-        try:
-            tmp.write_text(dump_person(person), encoding="utf-8", newline="\n")
-            _replace_retry(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        atomic_write_text(path, dump_person(person))
         self._people[person.person_id] = person
         self._sig = self._dir_sig()
 
@@ -272,27 +295,3 @@ class PeopleRegistry:
                         )
                     index[key] = person.person_id
         return index
-
-
-def _read_text_retry(path: Any, retries: int = 3) -> str | None:
-    for attempt in range(retries):
-        try:
-            return path.read_text("utf-8")
-        except FileNotFoundError:
-            return None
-        except OSError:
-            if attempt == retries - 1:
-                raise
-            time.sleep(0.03)
-    return None
-
-
-def _replace_retry(src: Any, dst: Any, retries: int = 3) -> None:
-    for attempt in range(retries):
-        try:
-            src.replace(dst)
-            return
-        except PermissionError:
-            if attempt == retries - 1:
-                raise
-            time.sleep(0.03)

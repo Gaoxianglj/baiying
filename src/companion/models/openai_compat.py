@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import mimetypes
 import time
 from dataclasses import dataclass, field
 from ipaddress import ip_address
@@ -34,9 +35,14 @@ class ChatMessage:
             return {"role": role, "content": self.content}
         parts: list[dict[str, Any]] = [{"type": "text", "text": self.content}]
         for path in self.images:
-            b64 = base64.b64encode(path.read_bytes()).decode()
+            try:
+                raw = path.read_bytes()
+            except OSError as e:
+                raise ModelError(f"读取图片失败：{path.name}（{e}）") from e
+            mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+            b64 = base64.b64encode(raw).decode()
             parts.append(
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
             )
         return {"role": role, "content": parts}
 
@@ -68,13 +74,15 @@ class OpenAICompatClient:
         self.model = model
         self.extra_body = extra_body or {}
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        host = httpx.URL(base_url).host
+        host = httpx.URL(base_url).host or ""
         try:
             local = ip_address(host).is_loopback
         except ValueError:
             local = host.rstrip(".").lower() == "localhost"
+        client_timeout = httpx.Timeout(timeout, connect=min(15.0, timeout))
         self._http = httpx.Client(
-            base_url=base_url.rstrip("/"), headers=headers, timeout=timeout, transport=transport,
+            base_url=base_url.rstrip("/"), headers=headers, timeout=client_timeout,
+            transport=transport,
             trust_env=not local,  # 本地 Ollama 直连；远端 API 仍沿用用户代理与证书设置。
         )
 
@@ -123,6 +131,8 @@ class OpenAICompatClient:
         """返回 L2 归一化后的向量矩阵（行 = 文本）。"""
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
+        if not self.model:
+            raise ModelError(f"{self.name} 没有配置模型名")
         data = self._post("/embeddings", {"model": self.model, "input": texts})
         try:
             rows = sorted(data["data"], key=lambda d: d["index"])

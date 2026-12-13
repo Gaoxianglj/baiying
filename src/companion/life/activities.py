@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -256,6 +257,7 @@ class ActivityRunner:
     ) -> None:
         self._make = make_backend
         self._backend: LifeBackend | None = None
+        self._lock = threading.RLock()
         self.appearance = appearance
         self.rng = rng or random.Random()
 
@@ -264,9 +266,10 @@ class ActivityRunner:
         return self._make is not None
 
     def close(self) -> None:
-        if self._backend is not None:
-            self._backend.close()
-            self._backend = None
+        with self._lock:
+            if self._backend is not None:
+                self._backend.close()
+                self._backend = None
 
     def refresh_outfit(self, now: datetime | None = None) -> Path | None:
         """若穿搭发生变化，复用做事进程按基础设定图重新生成当前服装设定图。"""
@@ -274,10 +277,11 @@ class ActivityRunner:
             return None
         if not self.appearance.needs_outfit_refresh():
             return self.appearance.outfit_path()
-        if self._backend is None:
-            assert self._make is not None
-            self._backend = self._make()
-        return self.appearance.refresh_outfit(self._backend, now=now)
+        with self._lock:
+            if self._backend is None:
+                assert self._make is not None
+                self._backend = self._make()
+            return self.appearance.refresh_outfit(self._backend, now=now)
 
     def perform(self, prep: ActivityPrep) -> ActivityResult | None:
         """挑一件事并做完（几十秒到几分钟）；出错返回 None。"""
@@ -314,10 +318,14 @@ class ActivityRunner:
         return self.rng.choices(keys, weights=vals, k=1)[0]
 
     def _perform(self, prep: ActivityPrep) -> ActivityResult:
-        if self._backend is None:
-            assert self._make is not None
-            self._backend = self._make()
-        b = self._backend
+        with self._lock:
+            if self._backend is None:
+                assert self._make is not None
+                self._backend = self._make()
+            b = self._backend
+            return self._perform_with_backend(b, prep)
+
+    def _perform_with_backend(self, b: LifeBackend, prep: ActivityPrep) -> ActivityResult:
         owner = prep.owner_name or "主人"
         allowed_kinds = list(prep.kinds)
         if prep.weights:

@@ -93,18 +93,21 @@ class Incoming:
         voice: str | None = None,
     ) -> str:
         """把占位符换成看图结果、展开的聊天记录、文件说明和听到的语音；
-        没给内容的记作“[聊天记录]”“[文件：名字]”“[语音]”。"""
-        text = self.text.replace(VOICE_MARKER, voice or _PLACEHOLDERS["record"])
+        没给内容的记作“[聊天记录]”“[文件：名字]”“[语音]”。单遍替换避免描述中含占位符被二次替换。"""
+        mapping: dict[str, str] = {VOICE_MARKER: voice or _PLACEHOLDERS["record"]}
         for i, desc in enumerate(images):
-            text = text.replace(image_marker(i), desc)
+            mapping[image_marker(i)] = desc
         for i, ref in enumerate(self.files):
-            given = files[i] if files and i < len(files) else f"[文件：{ref.name}]"
-            text = text.replace(file_marker(i), given)
+            mapping[file_marker(i)] = (
+                files[i] if files and i < len(files) else f"[文件：{ref.name}]"
+            )
         forwards = forwards or []
         for i in range(len(self.forwards)):
-            body = forwards[i] if i < len(forwards) else _PLACEHOLDERS["forward"]
-            text = text.replace(forward_marker(i), body)
-        return text
+            mapping[forward_marker(i)] = (
+                forwards[i] if i < len(forwards) else _PLACEHOLDERS["forward"]
+            )
+        pattern = re.compile("|".join(re.escape(k) for k in mapping))
+        return pattern.sub(lambda m: mapping[m.group(0)], self.text)
 
 
 def parse_segments(message: Any, self_id: str, names: dict[str, str] | None = None) -> Incoming:

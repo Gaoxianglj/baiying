@@ -43,6 +43,7 @@ class LocalMcpBridge:
         self.server_name = server_name
         self.token = secrets.token_hex(24)
         self._lock = threading.Lock()
+        self._call_lock = threading.Lock()
         self._tools: ToolSet | None = None
         bridge = self
 
@@ -65,6 +66,9 @@ class LocalMcpBridge:
                     length = int(self.headers.get("Content-Length") or "0")
                 except ValueError:
                     self._send_empty(400)
+                    return
+                if length < 0 or length > 10 * 1024 * 1024:
+                    self._send_empty(413 if length > 0 else 400)
                     return
                 raw = self.rfile.read(length)
                 try:
@@ -91,6 +95,7 @@ class LocalMcpBridge:
             def _send_empty(self, status: int) -> None:
                 self.send_response(status)
                 self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -98,10 +103,12 @@ class LocalMcpBridge:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(encoded)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(encoded)
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.daemon_threads = True
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -195,9 +202,16 @@ class LocalMcpBridge:
             }
         args = params.get("arguments")
         meta = params.get("_meta") or {}
-        call_id = str(meta.get("progressToken") or rid or uuid4().hex)
+        progress_token = meta.get("progressToken")
+        raw_id = (
+            progress_token
+            if progress_token is not None
+            else (rid if rid is not None else uuid4().hex)
+        )
+        call_id = str(raw_id)
         try:
-            outcome = tools.call(name, args if isinstance(args, dict) else {}, call_id)
+            with self._call_lock:
+                outcome = tools.call(name, args if isinstance(args, dict) else {}, call_id)
         except Exception:
             log.exception("本地 MCP 技能调用失败：%s", name)
             return {

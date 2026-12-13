@@ -24,10 +24,12 @@ def _build_subscription_backend(
 ) -> SubscriptionBackend:
     sub_cfg = config.models.subscription
     if provider == "agy":
+        agy_dir = config.data_dir / ("agy-task" if task_mode else "agy")
+        app_data = f"{sub_cfg.agy_app_data_dir}-task" if task_mode else sub_cfg.agy_app_data_dir
         return AgyBackend.from_agy(
             sub_cfg.agy_command,
-            config.data_dir / "agy",
-            app_data_dir=sub_cfg.agy_app_data_dir,
+            agy_dir,
+            app_data_dir=app_data,
             model=sub_cfg.agy_model,
             effort=sub_cfg.agy_effort,
             timeout=sub_cfg.timeout_seconds,
@@ -35,6 +37,7 @@ def _build_subscription_backend(
             sessions=sessions,
             persistent_chats=sub_cfg.persistent_chats or task_mode,
             recover_pending=task_mode,
+            enable_native_tools=sub_cfg.native_tools,
         )
     return CodexAppServerBackend.from_codex(
         sub_cfg.codex_command,
@@ -99,13 +102,14 @@ def build_gateway(config: Config, *, task_mode: bool = False,
 
     fb = config.models.fallback
     fallback = None
-    if fb.api_key is not None and fb.model:
+    fb_key = fb.api_key.get_secret_value().strip() if fb.api_key is not None else ""
+    if fb_key and fb.model:
         fallback = PricedBackend(
             client=OpenAICompatClient(
                 name="fallback",
                 base_url=fb.base_url,
                 model=fb.model,
-                api_key=fb.api_key.get_secret_value().strip(),
+                api_key=fb_key,
                 timeout=fb.timeout_seconds,
                 extra_body=fb.extra_body,
             ),

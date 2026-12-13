@@ -12,6 +12,8 @@ from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from companion.fs import atomic_write_text, read_text_retry
+
 log = logging.getLogger(__name__)
 
 EVENT_SCHEMA_VERSION = 1
@@ -47,7 +49,7 @@ class Event(BaseModel):
 class EventLog:
     def __init__(self, events_dir: Path) -> None:
         self._dir = events_dir
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def file_for(self, ts: datetime) -> Path:
         return self._dir / f"{ts.astimezone(UTC):%Y-%m}.jsonl"
@@ -82,33 +84,35 @@ class EventLog:
                     else:
                         kept.append(line)
                 if len(kept) != len(lines):
-                    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-                    try:
-                        tmp.write_text("".join(kept), encoding="utf-8", newline="")
-                        tmp.replace(path)
-                    except BaseException:
-                        tmp.unlink(missing_ok=True)
-                        raise
+                    atomic_write_text(path, "".join(kept), newline="")
         return removed
 
     def iter_events(self, since: datetime | None = None,
                     *, include_private: bool = False) -> Iterator[Event]:
         """按文件（月份）顺序读出事件。损坏的行（如写到一半断电）记录警告后跳过。"""
-        for path in sorted(self._dir.glob("*.jsonl")):
-            if since is not None and path.stem < f"{since.astimezone(UTC):%Y-%m}":
+        from companion.trpg.policy import public_event
+
+        policy = self._dir.parent.parent / "run/trpg-protected.json"
+        since_month = f"{since.astimezone(UTC):%Y-%m}" if since is not None else None
+        with self._lock:
+            paths = sorted(self._dir.glob("*.jsonl")) if self._dir.exists() else []
+        for path in paths:
+            if since_month is not None and path.stem < since_month:
                 continue
-            with path.open(encoding="utf-8") as f:
-                for lineno, line in enumerate(f, 1):
-                    if not line.strip():
-                        continue
-                    try:
-                        event = Event.model_validate_json(line)
-                    except ValidationError:
-                        log.warning("跳过损坏的事件行 %s:%d", path.name, lineno)
-                        continue
-                    from companion.trpg.policy import public_event
-                    policy = self._dir.parent.parent / "run/trpg-protected.json"
-                    if not include_private and not public_event(event, policy):
-                        continue
-                    if since is None or event.ts >= since:
-                        yield event
+            with self._lock:
+                raw = read_text_retry(path)
+            if not raw:
+                continue
+            for lineno, line in enumerate(raw.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    event = Event.model_validate_json(line)
+                except ValidationError:
+                    log.warning("跳过损坏的事件行 %s:%d", path.name, lineno)
+                    continue
+                if since is not None and event.ts < since:
+                    continue
+                if not include_private and not public_event(event, policy):
+                    continue
+                yield event

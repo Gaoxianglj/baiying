@@ -218,7 +218,7 @@ class Host:
                         else "团的状态刚有更新，我先沿用最新存档。请再确认你现在打算怎么做。"
                     ),
                 }
-            result = self._execute(ctx, campaign, plan, version, description)
+            result = self._execute(ctx, fresh, plan, version, description)
             result = self.present(ctx, result, description)
             self._outbox(result)
             with self.store.connect(write=True) as conn:

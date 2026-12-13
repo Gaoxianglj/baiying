@@ -217,6 +217,7 @@ class SessionExtractor:
                 confidence=_unit(raw.get("confidence"), 0.7),
                 importance=_unit(raw.get("importance"), 0.5),
                 pinned=bool(raw.get("pin")),
+                channel=events[0].channel,
             )
             out.facts.append((fact, supersedes))
         for note in out.dropped:

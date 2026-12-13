@@ -8,10 +8,12 @@ Companion 持有一个 Life：组装上下文时向它要“你的今天”“�
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from companion.config import Config
+from companion.fs import atomic_write_text
 from companion.life.activities import (
     WRITE_KINDS,
     ActivityPrep,
@@ -76,6 +78,7 @@ class Life:
         self.days = DayBook(layout.self_dir / "days", self.start_hour)
         self.owner = OwnerPolicy(self.cfg.owner_chat, self.days, log)
         self.appearance = AppearanceStore(layout, self.name)
+        self._lock = threading.RLock()
         self._plan_failed_at: datetime | None = None
         self._limits: tuple[datetime, RateLimits] | None = None
 
@@ -154,8 +157,9 @@ class Life:
         plan = self.days.plan(now)
         if plan is not None:
             return plan
-        if self._plan_failed_at is not None and now - self._plan_failed_at < PLAN_RETRY:
-            return None
+        with self._lock:
+            if self._plan_failed_at is not None and now - self._plan_failed_at < PLAN_RETRY:
+                return None
 
         prefs_text = self._read("preferences.md")
         saved_cycle = ReadingCycle.from_json(self.index.get_meta(READING_CYCLE_META))
@@ -173,9 +177,7 @@ class Life:
             except ModelError as e:
                 log.warning("更新喜欢的作家书单失败（下次再试）：%s", e)
             else:
-                (self.layout.self_dir / "preferences.md").write_text(
-                    new_prefs, encoding="utf-8", newline="\n"
-                )
+                atomic_write_text(self.layout.self_dir / "preferences.md", new_prefs)
                 new_cycle.cycle_start = self.days.key(now)
                 self.index.set_meta(READING_CYCLE_META, new_cycle.to_json())
                 commit_memory(
@@ -202,10 +204,12 @@ class Life:
                 validate_reading=validator,
             )
         except ModelError as e:
-            self._plan_failed_at = now
+            with self._lock:
+                self._plan_failed_at = now
             log.warning("生成今天的安排失败（%s 后再试）：%s", PLAN_RETRY, e)
             return None
-        self._plan_failed_at = None
+        with self._lock:
+            self._plan_failed_at = None
         self.days.set_plan(now, plan)
         if state.authors:
             done_set = set(state.completed) | set(matched_authors(plan.reading, state.authors))
@@ -319,7 +323,8 @@ class Life:
     def activity_done(self, now: datetime) -> None:
         """做完（或没做成）一件：记下时间，算进这段自主时间的件数。"""
         self.index.set_meta(LAST_ACTIVITY_META, now.isoformat())
-        self._limits = None  # 下次重新读额度，看这件事花了多少
+        with self._lock:
+            self._limits = None  # 下次重新读额度，看这件事花了多少
         session = QuotaSession.from_json(self.index.get_meta(QUOTA_META))
         if session is not None:
             session.count += 1
@@ -339,9 +344,14 @@ class Life:
         if result.kind in WRITE_KINDS and result.text:
             folder = self.layout.self_dir / "writings"
             folder.mkdir(parents=True, exist_ok=True)
-            saved = folder / f"{self.days.key(now)}-{now.astimezone():%H%M}.md"
+            stem = f"{self.days.key(now)}-{now.astimezone():%H%M}"
+            saved = folder / f"{stem}.md"
+            seq = 2
+            while saved.exists():
+                saved = folder / f"{stem}-{seq}.md"
+                seq += 1
             title = result.title.removeprefix("写了")
-            saved.write_text(f"# {title}\n\n{result.text}\n", encoding="utf-8", newline="\n")
+            atomic_write_text(saved, f"# {title}\n\n{result.text}\n")
             entry["file"] = f"writings/{saved.name}"
         if image:
             entry["image"] = image
@@ -351,8 +361,9 @@ class Life:
         return saved
 
     def _rate_limits(self, now: datetime) -> RateLimits | None:
-        if self._limits is not None and now - self._limits[0] < LIMITS_MAX_AGE:
-            return self._limits[1]
+        with self._lock:
+            if self._limits is not None and now - self._limits[0] < LIMITS_MAX_AGE:
+                return self._limits[1]
         sub = self.gateway.active_subscription(now)
         if sub is None:
             return None
@@ -361,7 +372,8 @@ class Life:
         except ModelError as e:
             log.warning("读取订阅额度失败：%s", e)
             return None
-        self._limits = (now, limits)
+        with self._lock:
+            self._limits = (now, limits)
         return limits
 
     def _activity_context(self, now: datetime) -> str:

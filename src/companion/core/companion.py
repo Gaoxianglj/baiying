@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -199,12 +200,14 @@ class Companion:
     ) -> None:
         self.config = config
         self.name = config.persona.name
+        self.lock = threading.RLock()
         self.layout = MemoryLayout(config.memory_dir)
         self.ingest = Ingest(self.layout)
         ensure_gitignore(self.layout)
         self.people = self.ingest.people
         self.log = self.ingest.log
         self.index = MemoryIndex(self.layout)
+        self.people.on_merge = self.index.merge_person
         self.embedder = embedder if embedder is not None else build_embedder(config)
         self.gateway = gateway if gateway is not None else build_gateway(config)
         emb_cfg = config.models.embedding
@@ -1309,16 +1312,17 @@ class Companion:
     ) -> Sticker | None:
         cfg = self.config.stickers
         now = now or datetime.now(UTC)
-        last = self._last_sticker.get(channel)
-        if last is not None and (now - last).total_seconds() < cfg.min_interval_seconds:
-            return None
-        if not force_prob and self._rng.random() >= cfg.send_probability:
-            return None
-        sticker = self.stickers.pick(emotion, embed=self._embed_quietly, rng=self._rng)
-        if sticker is not None:
-            self._last_sticker[channel] = now
-            self.stickers.mark_used(sticker.digest, now)
-        return sticker
+        with self.lock:
+            last = self._last_sticker.get(channel)
+            if last is not None and (now - last).total_seconds() < cfg.min_interval_seconds:
+                return None
+            if not force_prob and self._rng.random() >= cfg.send_probability:
+                return None
+            sticker = self.stickers.pick(emotion, embed=self._embed_quietly, rng=self._rng)
+            if sticker is not None:
+                self._last_sticker[channel] = now
+                self.stickers.mark_used(sticker.digest, now)
+            return sticker
 
     def _embed_quietly(self, texts: list[str]):
         try:
@@ -1367,6 +1371,7 @@ class Companion:
             confidence=1.0,
             importance=1.0,
             pinned=True,
+            channel=source.channel,
         )
         self.index.add_fact(fact, now=now)
         self.sync_vectors()
@@ -1388,21 +1393,32 @@ class Companion:
 
     def forget(self, items: list[tuple[MemoryKind, str]]) -> tuple[int, int]:
         """彻底删除记忆及其出处消息；出处消息还支撑着的其他记忆一并删除。返回（记忆数，消息数）。"""
-        to_delete = set(items)
-        event_ids: set[str] = set()
-        for kind, mid in items:
-            event_ids |= set(self.index.delete(kind, mid))
-        for kind, mid in self.index.memories_from_events(event_ids):
-            if (kind, mid) not in to_delete:
-                to_delete.add((kind, mid))
-                event_ids |= set(self.index.delete(kind, mid))
-        removed = self.log.redact(event_ids)
-        self.lexicon.redact_events(event_ids)
-        # 旧上下文/压缩摘要可能仍带被遗忘内容，不再复用这些线程。
-        self.gateway.rotate_chat_sessions("forget")
-        self._drop_orphan_images(removed)
-        commit_memory(self.layout, self.name, f"按要求忘掉了 {len(to_delete)} 条记忆")
-        return len(to_delete), len(removed)
+        with self.lock:
+            to_delete: set[tuple[MemoryKind, str]] = set()
+            frontier = list(items)
+            event_ids: set[str] = set()
+            while frontier:
+                batch = [pair for pair in frontier if pair not in to_delete]
+                frontier = []
+                if not batch:
+                    break
+                for kind, mid in batch:
+                    to_delete.add((kind, mid))
+                    try:
+                        event_ids |= set(self.index.delete(kind, mid))
+                    except KeyError:
+                        continue
+                if event_ids:
+                    for kind, mid in self.index.memories_from_events(event_ids):
+                        if (kind, mid) not in to_delete:
+                            frontier.append((kind, mid))
+            removed = self.log.redact(event_ids)
+            self.lexicon.redact_events(event_ids)
+            # 旧上下文/压缩摘要可能仍带被遗忘内容，不再复用这些线程。
+            self.gateway.rotate_chat_sessions("forget")
+            self._drop_orphan_images(removed)
+            commit_memory(self.layout, self.name, f"按要求忘掉了 {len(to_delete)} 条记忆")
+            return len(to_delete), len(removed)
 
     # ---- 图片 ----
 

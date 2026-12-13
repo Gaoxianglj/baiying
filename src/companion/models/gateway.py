@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -135,10 +136,11 @@ class ModelGateway:
 
     def _sync_slots(self) -> None:
         """保持槽位引用与外部直接赋值（测试常见）同步。"""
-        self._primary.backend = self.subscription
-        self._primary.error = self.subscription_error
-        self._backup.backend = self.backup_subscription
-        self._backup.error = self.backup_subscription_error
+        with self._lock:
+            self._primary.backend = self.subscription
+            self._primary.error = self.subscription_error
+            self._backup.backend = self.backup_subscription
+            self._backup.error = self.backup_subscription_error
 
     def _sub_slots(self) -> list[_SubSlot]:
         self._sync_slots()
@@ -149,14 +151,23 @@ class ModelGateway:
         closed_sessions: set[int] = set()
         for slot in (self._primary, self._backup):
             if slot.backend is not None:
-                slot.backend.close()
                 sessions = getattr(slot.backend, "sessions", None)
+                try:
+                    slot.backend.close()
+                except Exception:
+                    log.exception("关闭 %s 后端失败", slot.name)
                 if sessions is not None and id(sessions) not in closed_sessions:
                     closed_sessions.add(id(sessions))
-                    sessions.close()
+                    try:
+                        sessions.close()
+                    except Exception:
+                        log.exception("关闭 %s 会话库失败", slot.name)
         for b in (self.fallback, self.local):
             if b is not None:
-                b.client.close()
+                try:
+                    b.client.close()
+                except Exception:
+                    log.exception("关闭 %s 客户端失败", b.client.name)
 
     # ---- 调用 ----
 
@@ -184,13 +195,13 @@ class ModelGateway:
                             or (control.deadline and time.monotonic() > control.deadline)):
                 raise ModelError("任务已停止或达到运行时限，不再发起新的模型调用")
             try:
-                if observer is not None:
-                    observer("backend/changed", {"backend": name})
                 if name in ("subscription", "backup_subscription"):
                     slot = self._primary if name == "subscription" else self._backup
                     if not self._slot_ready(slot, now):
                         continue
                     assert slot.backend is not None
+                    if observer is not None:
+                        observer("backend/changed", {"backend": name})
                     result = slot.backend.chat(
                         messages, json_schema=json_schema, max_tokens=max_tokens,
                         **({"tools": tools, "observer": observer, "control": control}
@@ -204,6 +215,8 @@ class ModelGateway:
                     priced = self.fallback if name == "fallback" else self.local
                     if priced is None or not self._within_budget(name, priced, now):
                         continue
+                    if observer is not None:
+                        observer("backend/changed", {"backend": name})
                     known = {(m.role, m.content, m.images) for m in messages}
                     extra = [m for m in (tools.history if tools else [])
                              if (m.role, m.content, m.images) not in known]
@@ -217,8 +230,15 @@ class ModelGateway:
                 log.warning("%s 调用失败：%s", name, e)
                 if name in ("subscription", "backup_subscription") and e.retryable:
                     self._pause_slot(self._primary if name == "subscription" else self._backup, now)
-                if not e.retryable and active_prefer == name:
-                    if not (name == "subscription" and self.backup_subscription is not None):
+                if control and control.stopped.is_set():
+                    raise ModelError("任务已停止或达到运行时限，不再发起新的模型调用") from e
+                if not e.retryable:
+                    msg_lower = str(e).lower()
+                    if "已取消" in msg_lower or "interrupted" in msg_lower:
+                        break
+                    if active_prefer == name and not (
+                        name == "subscription" and self.backup_subscription is not None
+                    ):
                         break
                 continue
             if json_schema is not None:
@@ -277,12 +297,16 @@ class ModelGateway:
     # ---- 状态 ----
 
     def _slot_status(self, slot: _SubSlot, now: datetime) -> BackendStatus:
-        if slot.backend is None:
-            return BackendStatus(slot.name, False, slot.error or "未启用")
-        limits = slot.backend.last_rate_limits
+        with self._lock:
+            backend = slot.backend
+            error = slot.error
+            paused_until = slot.paused_until
+        if backend is None:
+            return BackendStatus(slot.name, False, error or "未启用")
+        limits = backend.last_rate_limits
         used = f"，额度已用 {limits.max_used_percent():.0f}%" if limits else ""
-        if slot.paused_until and now < slot.paused_until:
-            detail = f"暂停至 {slot.paused_until.astimezone():%m-%d %H:%M}{used}"
+        if paused_until and now < paused_until:
+            detail = f"暂停至 {paused_until.astimezone():%m-%d %H:%M}{used}"
             return BackendStatus(slot.name, False, detail)
         return BackendStatus(slot.name, True, "可用" + used)
 
@@ -420,10 +444,23 @@ class ModelGateway:
         )
 
 
+_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
 def _extract_json_text(text: str) -> str:
-    """去掉模型偶尔包在 JSON 外面的 ``` 代码块。"""
+    """去掉模型偶尔包在 JSON 外面的说明文字或 ``` 代码块。"""
     stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        return stripped
+    m = _FENCE_RE.search(stripped)
+    if m:
+        return m.group(1).strip()
     if stripped.startswith("```"):
         stripped = stripped.split("\n", 1)[1] if "\n" in stripped else ""
         stripped = stripped.rsplit("```", 1)[0]
-    return stripped.strip()
+        return stripped.strip()
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        return stripped[start : end + 1].strip()
+    return stripped

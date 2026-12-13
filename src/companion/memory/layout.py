@@ -20,12 +20,17 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 from string import Template
 from typing import Any
+
+from companion.fs import atomic_write_text
+
+_GIT_LOCK = threading.RLock()
 
 FORMAT_NAME = "companion-memory"
 FORMAT_VERSION = 1
@@ -138,7 +143,7 @@ def ensure_gitignore(layout: MemoryLayout) -> bool:
         return False
     if text and not text.endswith("\n"):
         text += "\n"
-    path.write_text(text + "\n".join(missing) + "\n", encoding="utf-8", newline="\n")
+    atomic_write_text(path, text + "\n".join(missing) + "\n")
     return True
 
 
@@ -187,23 +192,25 @@ def commit_memory(layout: MemoryLayout, persona_name: str, message: str) -> bool
             errors="replace",
         ).stdout
 
-    run("add", "-A")
-    if not run("status", "--porcelain").strip():
-        return False
-    run("commit", "-m", message)
-    return True
+    with _GIT_LOCK:
+        run("add", "-A")
+        if not run("status", "--porcelain").strip():
+            return False
+        run("commit", "-m", message)
+        return True
 
 
 def update_manifest(layout: MemoryLayout, **derived: str | None) -> None:
     """记录派生层由哪些模型生成（如 embedding_model）。"""
-    manifest = load_manifest(layout)
-    changed = False
-    for key, value in derived.items():
-        if manifest["derived"].get(key) != value:
-            manifest["derived"][key] = value
-            changed = True
-    if changed:
-        layout.manifest_path.write_text(_dump_json(manifest), encoding="utf-8", newline="\n")
+    with _GIT_LOCK:
+        manifest = load_manifest(layout)
+        changed = False
+        for key, value in derived.items():
+            if manifest["derived"].get(key) != value:
+                manifest["derived"][key] = value
+                changed = True
+        if changed:
+            atomic_write_text(layout.manifest_path, _dump_json(manifest))
 
 
 def _git_init_and_commit(root: Path, persona_name: str) -> None:

@@ -70,7 +70,8 @@ CREATE TABLE facts (
     last_recalled_at TEXT NOT NULL,
     recall_count     INTEGER NOT NULL DEFAULT 0,
     pinned           INTEGER NOT NULL DEFAULT 0,
-    created_at       TEXT NOT NULL
+    created_at       TEXT NOT NULL,
+    channel          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX facts_current ON facts (subject, predicate) WHERE valid_to IS NULL;
 
@@ -128,6 +129,7 @@ class Fact(BaseModel):
     confidence: float = Field(0.8, ge=0, le=1)
     importance: float = Field(0.5, ge=0, le=1)
     pinned: bool = False
+    channel: str = ""
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,11 @@ class MemoryIndex:
                 f"index.sqlite 结构版本 {version} 与程序的 {SCHEMA_VERSION} 不一致；"
                 "它是派生层，可删除后重建"
             )
+        else:
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(facts)").fetchall()}
+            if "channel" not in cols:
+                with self._tx() as c:
+                    c.execute("ALTER TABLE facts ADD COLUMN channel TEXT NOT NULL DEFAULT ''")
 
     def reset(self) -> None:
         """清空派生层，准备从事件日志重建。"""
@@ -293,7 +300,7 @@ class MemoryIndex:
         now = now or datetime.now(UTC)
         with self._tx() as c:
             c.execute(
-                "INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                "INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
                 (
                     fact.id,
                     fact.subject,
@@ -309,6 +316,7 @@ class MemoryIndex:
                     _iso(fact.valid_from),
                     int(fact.pinned),
                     _iso(now),
+                    fact.channel,
                 ),
             )
             for old_id in supersedes or []:
@@ -588,6 +596,19 @@ class MemoryIndex:
         if not updated:
             raise MemoryIndexError(f"要取代的事实不存在或已失效：{old_id}")
 
+    def merge_person(self, old_id: str, new_id: str) -> None:
+        """人物跨平台合并后，将旧 person_id 下的事实与情景参与记录迁移到新 person_id。"""
+        if not old_id or old_id == new_id:
+            return
+        with self._tx() as c:
+            c.execute("UPDATE facts SET subject = ? WHERE subject = ?", (new_id, old_id))
+            c.execute(
+                "INSERT OR IGNORE INTO episode_people (episode_id, person_id) "
+                "SELECT episode_id, ? FROM episode_people WHERE person_id = ?",
+                (new_id, old_id),
+            )
+            c.execute("DELETE FROM episode_people WHERE person_id = ?", (old_id,))
+
     def counts(self) -> dict[str, int]:
         with self._lock:
             c = self._conn
@@ -641,6 +662,7 @@ def _fact(row: sqlite3.Row) -> Fact:
         confidence=row["confidence"],
         importance=row["importance"],
         pinned=bool(row["pinned"]),
+        channel=row["channel"] if "channel" in row.keys() else "",
     )
 
 

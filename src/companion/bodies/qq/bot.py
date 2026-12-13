@@ -509,6 +509,11 @@ class QQBot:
         return await loop.run_in_executor(self._executor, partial(fn, *args, **kwargs))
 
     def close(self) -> None:
+        # 先解除所有等待中的审批事件，避免 _ask_owner 阻塞 executor.shutdown(wait=True)
+        for entry in list(self._approvals.values()):
+            entry[1] = False
+            entry[0].set()
+        self._approvals.clear()
         self._promise_executor.shutdown(wait=True)
         self._trpg_executor.shutdown(wait=True)
         self._executor.shutdown(wait=True)
@@ -1716,6 +1721,10 @@ class QQBot:
     def _ask_owner(self, src: Source, question: str, loop: asyncio.AbstractEventLoop) -> bool:
         """（在后台线程里）把审批请求发给主人，等 /批准 或 /拒绝；超时算拒绝。"""
         code = f"{self.rng.randrange(1000, 10000)}"
+        for _ in range(32):
+            if code not in self._approvals:
+                break
+            code = f"{self.rng.randrange(1000, 10000)}"
         waiter = threading.Event()
         self._approvals[code] = [waiter, False]
         minutes = self.c.config.skills.agent.approval_timeout_minutes
@@ -1962,9 +1971,16 @@ class QQBot:
         )
 
     async def _trpg_deliver(self, src, ctx, result):
-        if result.get("campaign") and result.get("visibility") != "kp":
-            result = await self._trpg_call(self.c.trpg.host.present, ctx, result, src.incoming.text)
-            await self._trpg_call(self.c.trpg.host._outbox, result)
+        if result.get("campaign") and result.get("visibility") != "kp" and not result.get("spoken"):
+            try:
+                camp = await self._trpg_call(self.c.trpg.service.campaign, ctx, result["campaign"])
+            except SkillError:
+                camp = None
+            if camp is not None and self.c.trpg.host.enabled(camp):
+                result = await self._trpg_call(
+                    self.c.trpg.host.present, ctx, result, src.incoming.text
+                )
+                await self._trpg_call(self.c.trpg.host._outbox, result)
         allowed, saved_text = await self._trpg_call(
             self.c.trpg.prepare_delivery, result.get("outbox")
         )
@@ -2015,7 +2031,10 @@ class QQBot:
         if not self.c.config.skills.enabled or not self.c.config.skills.dice.enabled:
             await self._send(src, "骰子功能或技能总开关已关闭。", reply_to=src.message_id)
             return
-        dice = next(s for s in self.c.skills.all if isinstance(s, Dice))
+        dice = next((s for s in self.c.skills.all if isinstance(s, Dice)), None)
+        if dice is None:
+            await self._send(src, "当前未加载骰子技能。", reply_to=src.message_id)
+            return
         pid = await self._call(self.c.people.ensure, "qq", src.user_id, src.name)
         ctx = SkillContext(
             "qq",
@@ -2115,7 +2134,10 @@ class QQBot:
             await self._send(src, "好，批准了。" if cmd == "批准" else "好，拒绝了。")
         elif cmd in {"任务", "任务状态", "继续任务", "停止任务", "追加任务", "压缩任务"}:
             ctx = self._make_skill_ctx(src, pid, is_owner=is_owner)
-            control = next(s for s in self.c.skills.all if isinstance(s, TaskControl))
+            control = next((s for s in self.c.skills.all if isinstance(s, TaskControl)), None)
+            if control is None:
+                await self._send(src, "当前未加载后台任务控制器。")
+                return
             try:
                 if cmd == "追加任务" and "｜" not in arg and "|" not in arg:
                     task_number, _, addition = arg.partition(" ")
@@ -2241,10 +2263,11 @@ class QQBot:
             await self._bind(src, platform, account, pid)
             return
         code = f"{self.rng.randrange(10**4):04d}"
+        safe_name = src.name.replace("\t", " ").replace("\r", " ").replace("\n", " ")
         await self._call(
             self.c.index.set_meta,
             BIND_PREFIX + code,
-            f"{platform}\t{account}\t{pid}\t{src.name}",
+            f"{platform}\t{account}\t{pid}\t{safe_name}",
         )
         await self._notify_owners(
             f"{src.name}（QQ {src.user_id}）想把 {platform}:{account} 绑定为 ta 本人。"
@@ -2257,7 +2280,11 @@ class QQBot:
         if not raw:
             await self._send(src, "没有这个绑定请求。")
             return
-        platform, account, pid, name = raw.split("\t")
+        parts = raw.split("\t", 3)
+        if len(parts) != 4:
+            await self._send(src, "绑定请求格式损坏，请重新发起 /绑定。")
+            return
+        platform, account, pid, name = parts
         await self._bind(src, platform, account, pid, who=name)
         await self._call(self.c.index.set_meta, BIND_PREFIX + code.strip(), "")
 

@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from companion.fs import atomic_write_text
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ChatMessage, ModelError
 
@@ -97,10 +98,9 @@ class DayBook:
         return data if isinstance(data, dict) else {"date": key}
 
     def _save(self, key: str, data: dict[str, Any]) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        tmp = self.path(key).with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
-        tmp.replace(self.path(key))
+        atomic_write_text(
+            self.path(key), json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        )
 
     def plan(self, now: datetime) -> DayPlan | None:
         raw = self.load(self.key(now)).get("plan")

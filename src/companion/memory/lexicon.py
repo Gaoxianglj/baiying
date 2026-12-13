@@ -182,7 +182,6 @@ class LexiconBook:
             candidates = list(self._entries.values())
         exact_scope: LexiconEntry | None = None
         global_hit: LexiconEntry | None = None
-        any_hit: LexiconEntry | None = None
         for entry in candidates:
             forms = {normalize_term(f) for f in entry.all_forms()}
             if key not in forms:
@@ -194,8 +193,6 @@ class LexiconBook:
                 break
             if include_global and entry.scope == "global":
                 global_hit = entry
-            elif any_hit is None:
-                any_hit = entry
         return exact_scope or global_hit
 
     def record_observation(
@@ -229,7 +226,7 @@ class LexiconBook:
                 # 若已有相同词条：累加次数、补别名与例句；淡忘的唤醒，muted 保持沉默
                 existing.seen_count += hits
                 existing.last_seen_at = now_s
-                if existing.status == "faded":
+                if existing.status in ("faded", "dormant"):
                     existing.status = "active"
                 if existing.status in ("active", "faded"):
                     existing.stability_days = max(
@@ -309,10 +306,17 @@ class LexiconBook:
             self._reload_if_changed()
             existing = self.find_by_term(term, scope=scope, include_global=(scope == "global"))
             if existing is None and scope == "global":
-                # 若之前先作为某个群的 candidate 记过，升级为 global 时合并过去避免重复
-                any_cand = self.find_by_term(term, scope=None)
-                if any_cand is not None and any_cand.status == "candidate":
-                    existing = any_cand
+                # 若之前先作为某个群的 candidate 记过，升级为 global 时精确查找 candidate 合并避免重复
+                norm = normalize_term(term)
+                existing = next(
+                    (
+                        e
+                        for e in self._entries.values()
+                        if e.status == "candidate"
+                        and norm in {normalize_term(f) for f in e.all_forms()}
+                    ),
+                    None,
+                )
             if existing is not None:
                 if existing.status == "muted" and source != "manual":
                     return existing

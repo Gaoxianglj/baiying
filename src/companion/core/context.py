@@ -443,21 +443,33 @@ class ContextAssembler:
         for c in self.retriever.search(query, limit=self.cfg.limit * 2):
             if (c.kind, c.memory_id) in skip or c.relevance < self.cfg.min_relevance:
                 continue
-            strength = self.index.strength(c.kind, c.memory_id)
+            try:
+                strength = self.index.strength(c.kind, c.memory_id)
+                importance = self.index.importance(c.kind, c.memory_id)
+            except KeyError:
+                continue
             r = strength.retrievability(now)
             if r < forgetting.DORMANT_BELOW:
                 continue  # 想不起来了
-            importance = self.index.importance(c.kind, c.memory_id)
             if c.kind == "episode":
                 ep = self.index.get_episode(c.memory_id)
-                assert ep is not None
+                if ep is None:
+                    continue
                 if ep.channel.startswith("private:"):
                     if in_group or (person_id and person_id not in ep.participants):
                         continue
                 text, when = ep.summary, ep.started_at
             else:
                 fact = self.index.get_fact(c.memory_id)
-                assert fact is not None
+                if fact is None:
+                    continue
+                if fact.channel.startswith("private:"):
+                    if in_group:
+                        continue
+                    same_private = fact.channel == channel
+                    same_subject = bool(person_id and fact.subject == person_id)
+                    if not (same_private or same_subject):
+                        continue
                 text, when = fact.statement, fact.valid_from
             score = c.relevance * r * (0.5 + 0.5 * importance)
             out.append(Recalled(c.kind, c.memory_id, text, when, score, r < forgetting.FADED_BELOW))

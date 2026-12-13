@@ -225,6 +225,7 @@ class CodexAppServerBackend:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 env=self._env,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -453,16 +454,16 @@ class CodexAppServerBackend:
         references：参考图（调用方查过权限的本地文件），实测能保持角色和风格（2026-11-08）。"""
         with self._lock:
             self.start()
-            thread = self._request(
-                "thread/start",
-                {
-                    "cwd": str(self._workdir),
-                    "approvalPolicy": "never",
-                    "sandbox": "read-only",
-                    "baseInstructions": IMAGE_INSTRUCTIONS,
-                    "ephemeral": True,
-                },
-            )
+            img_thread: dict[str, Any] = {
+                "cwd": str(self._workdir),
+                "approvalPolicy": "never",
+                "sandbox": "read-only",
+                "baseInstructions": IMAGE_INSTRUCTIONS,
+                "ephemeral": True,
+            }
+            if self.model:
+                img_thread["model"] = self.model
+            thread = self._request("thread/start", img_thread)
             thread_id = (thread.get("thread") or {}).get("id")
             if not thread_id:
                 raise ModelError(f"thread/start 返回异常：{str(thread)[:200]}")
@@ -491,20 +492,25 @@ class CodexAppServerBackend:
     # ---- JSON-RPC ----
 
     def _send(self, message: dict[str, Any]) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
         try:
             with self._send_lock:
-                self._proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-                self._proc.stdin.flush()
-        except OSError as e:
+                proc = self._proc
+                if proc is None or proc.stdin is None:
+                    raise ModelError("codex app-server 进程未启动", retryable=True)
+                proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError) as e:
             raise ModelError(f"codex app-server 已退出：{e}", retryable=True) from e
 
-    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _request(
+        self, method: str, params: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
         self._next_id += 1
         request_id = self._next_id
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         self._send({"id": request_id, "method": method, "params": params})
         while True:
-            msg = self._receive()
+            msg = self._receive(deadline=deadline)
             if msg.get("id") == request_id and "method" not in msg:
                 if "error" in msg:
                     err = msg["error"]
@@ -520,8 +526,9 @@ class CodexAppServerBackend:
         deltas: list[str] = []
         final: str | None = None
         images: list[dict[str, Any]] = []
+        deadline = time.monotonic() + self.timeout
         while True:
-            msg = self._receive()
+            msg = self._receive(deadline=deadline)
             method = msg.get("method")
             params = msg.get("params") or {}
             if method is None:
@@ -604,11 +611,15 @@ class CodexAppServerBackend:
             self._observer(method, params)
 
     def interrupt_current(self) -> None:
-        if self._active_thread and self._active_turn and not self._interrupt_sent:
+        thread, turn = self._active_thread, self._active_turn
+        if thread and turn and not self._interrupt_sent:
             self._interrupt_sent = True
-            self._send({"id": -999, "method": "turn/interrupt", "params": {
-                "threadId": self._active_thread, "turnId": self._active_turn,
-            }})
+            try:
+                self._send({"id": -999, "method": "turn/interrupt", "params": {
+                    "threadId": thread, "turnId": turn,
+                }})
+            except ModelError:
+                pass
 
     def _pump_control(self) -> None:
         control = self._control
@@ -645,12 +656,12 @@ class CodexAppServerBackend:
                 self._observer = None
             return True
 
-    def _receive(self) -> dict[str, Any]:
-        deadline = time.monotonic() + self.timeout
+    def _receive(self, *, deadline: float | None = None) -> dict[str, Any]:
+        limit = time.monotonic() + self.timeout if deadline is None else deadline
         try:
             while True:
                 self._pump_control()
-                remaining = deadline - time.monotonic()
+                remaining = limit - time.monotonic()
                 if remaining <= 0:
                     raise queue.Empty
                 try:
@@ -679,16 +690,20 @@ class CodexAppServerBackend:
     def _read_loop(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         inbox = self._inbox
-        with proc.stdout:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    inbox.put(json.loads(line))
-                except json.JSONDecodeError:
-                    log.debug("忽略非 JSON 输出：%s", line[:200])
-        inbox.put(None)
+        try:
+            with proc.stdout:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        inbox.put(json.loads(line))
+                    except json.JSONDecodeError:
+                        log.debug("忽略非 JSON 输出：%s", line[:200])
+        except Exception:
+            log.debug("codex stdout 读取线程异常结束", exc_info=True)
+        finally:
+            inbox.put(None)
 
 
 # 关掉的功能：电脑操控、浏览器、插件（含其 MCP 服务器）、应用连接器、多代理

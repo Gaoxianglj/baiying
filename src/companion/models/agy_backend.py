@@ -32,6 +32,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from companion import __version__
+from companion.fs import atomic_write_text
 from companion.models.agy_mcp import LocalMcpBridge
 from companion.models.codex_app_server import INSTRUCTIONS, render_prompt
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
@@ -156,10 +157,9 @@ def ensure_lockdown_settings(
     if profile not in SETTINGS_PROFILES:
         raise ModelError(f"未知的 AGY 配置档：{profile}")
     root = (gemini_home or Path.home() / ".gemini") / clean
-    root.mkdir(parents=True, exist_ok=True)
     path = root / "settings.json"
     data = json.dumps(SETTINGS_PROFILES[profile], indent=2, ensure_ascii=False)
-    path.write_text(data, encoding="utf-8")
+    atomic_write_text(path, data)
     return path
 
 
@@ -265,6 +265,7 @@ class AgyBackend:
         self._proc: subprocess.Popen[str] | None = None
         self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._stderr: deque[str] = deque(maxlen=30)
+        self._stderr_lock = threading.Lock()
         self._next_id = 0
         self._reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
@@ -368,22 +369,24 @@ class AgyBackend:
         self._loaded.clear()
         self._active_session = None
         self._control = None
-        mcp, self._mcp = self._mcp, None
-        if mcp is not None:
-            mcp.close()
         proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            proc.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            proc.kill()
-            proc.wait()
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         for t in (self._reader, self._stderr_reader):
             if t is not None:
                 t.join(timeout=5)
+        mcp, self._mcp = self._mcp, None
+        if mcp is not None:
+            mcp.close()
 
     # ---- 对外接口 ----
 
@@ -480,47 +483,47 @@ class AgyBackend:
                     if key and self.sessions is not None:
                         self.sessions.put(key, session_id, policy)
                     need_configure = True
-                if need_configure:
-                    self._apply_session_config(session_id)
-                if key:
-                    self._loaded.add(session_id)
-
-                selected = messages
-                if key and self.sessions is not None:
-                    source = session_messages if row else session_bootstrap
-                    selected = [
-                        m
-                        for m in (source if source is not None else messages)
-                        if m.event_id is None or self.sessions.unseen(key, m.event_id)
-                    ]
-
-                prompt_text = render_prompt(selected, json_schema)
-                if active_tools is not None:
-                    prompt_text += (
-                        "\n\n当前已提供对应的原生工具（baiying_*）。需要技能时优先调用原生工具，"
-                        "不要把调用写成文本标记；arg 是参数或路径，写文件正文放 content，其他 "
-                        "content 填空。屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
-                    )
-                prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-                for m in selected:
-                    prompt_blocks.extend(self._image_blocks(m.images))
-
                 turn_started = False
                 text = ""
                 usage: dict[str, Any] = {}
                 try:
+                    if need_configure:
+                        self._apply_session_config(session_id)
+                    if key:
+                        self._loaded.add(session_id)
+
+                    selected = messages
                     if key and self.sessions is not None:
-                        self.sessions.pending(key)
+                        source = session_messages if row else session_bootstrap
+                        selected = [
+                            m
+                            for m in (source if source is not None else messages)
+                            if m.event_id is None or self.sessions.unseen(key, m.event_id)
+                        ]
+
+                    prompt_text = render_prompt(selected, json_schema)
+                    if active_tools is not None:
+                        prompt_text += (
+                            "\n\n当前已提供对应的原生工具（baiying_*）。需要技能时优先调用原生工具，"
+                            "不要把调用写成文本标记；arg 是参数或路径，写文件正文放 content，其他 "
+                            "content 填空。屏幕、剪贴板仍按原标记使用。工具返回前不要声称操作完成。"
+                        )
+                    prompt_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+                    for m in selected:
+                        prompt_blocks.extend(self._image_blocks(m.images))
+
                     self._observer = observer
                     self._active_session = session_id
                     self._control = control
                     self._control_sent.clear()
                     self._interrupt_sent = False
+                    if key and self.sessions is not None:
+                        self.sessions.pending(key)
                     turn_started = True
                     self._observe("turn/started", {"threadId": session_id, "turn": {}})
                     text, usage = self._prompt_turn(session_id, prompt_blocks)
-                except ModelError:
-                    if key and turn_started:
+                except ModelError as e:
+                    if key and turn_started and e.retryable:
                         self.close()
                     raise
                 finally:
@@ -569,19 +572,19 @@ class AgyBackend:
             session_id = created.get("sessionId")
             if not session_id:
                 raise ModelError(f"session/new 返回异常：{str(created)[:200]}")
-            self._apply_session_config(session_id)
-            prompt_blocks: list[dict[str, Any]] = [
-                {
-                    "type": "text",
-                    "text": (
-                        "请调用 image-generator 子代理按要求画一张图（只画一张），"
-                        f"生成完成后返回保存的文件路径。画面要求：{prompt}"
-                    ),
-                },
-                *self._image_blocks(references),
-            ]
             reply = ""
             try:
+                self._apply_session_config(session_id)
+                prompt_blocks: list[dict[str, Any]] = [
+                    {
+                        "type": "text",
+                        "text": (
+                            "请调用 image-generator 子代理按要求画一张图（只画一张），"
+                            f"生成完成后返回保存的文件路径。画面要求：{prompt}"
+                        ),
+                    },
+                    *self._image_blocks(references),
+                ]
                 reply, _ = self._prompt_turn(session_id, prompt_blocks, allow_empty=True)
                 brain_root = (self._gemini_home / self.app_data_dir / "brain").resolve()
                 found = _find_brain_image(brain_root, session_id, reply)
@@ -684,7 +687,9 @@ class AgyBackend:
 
     def _close_session_quietly(self, session_id: str) -> None:
         try:
-            self._request("session/close", {"sessionId": session_id})
+            self._request(
+                "session/close", {"sessionId": session_id}, timeout=min(5.0, self.timeout)
+            )
         except ModelError as e:
             log.debug("关闭 AGY 临时会话失败（%s）：%s", session_id, e)
 
@@ -697,6 +702,7 @@ class AgyBackend:
     ) -> tuple[str, dict[str, Any]]:
         self._next_id += 1
         request_id = self._next_id
+        deadline = time.monotonic() + self.timeout
         self._send(
             {
                 "jsonrpc": "2.0",
@@ -708,7 +714,7 @@ class AgyBackend:
         chunks: list[str] = []
         usage: dict[str, Any] = {}
         while True:
-            msg = self._receive()
+            msg = self._receive(deadline=deadline)
             if msg.get("id") == request_id and "method" not in msg:
                 if "error" in msg:
                     err = msg["error"]
@@ -759,21 +765,25 @@ class AgyBackend:
                 self._handle_side_message(msg)
 
     def _send(self, message: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            raise ModelError("agy acp 进程未启动", retryable=True)
         try:
             with self._send_lock:
-                self._proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-                self._proc.stdin.flush()
-        except OSError as e:
+                proc = self._proc
+                if proc is None or proc.stdin is None:
+                    raise ModelError("agy acp 进程未启动", retryable=True)
+                proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError) as e:
             raise ModelError(f"agy acp 已退出：{e}", retryable=True) from e
 
-    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _request(
+        self, method: str, params: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
         self._next_id += 1
         request_id = self._next_id
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         while True:
-            msg = self._receive()
+            msg = self._receive(deadline=deadline)
             if msg.get("id") == request_id and "method" not in msg:
                 if "error" in msg:
                     err = msg["error"]
@@ -792,8 +802,12 @@ class AgyBackend:
             tc_name = str(tc.get("name") or "")
             allowed = self._mcp is not None and tc_name in self._mcp.allowed_acp_tool_names()
             opts = params.get("options") or []
+            preferred = "allow_once" if allowed else "reject_once"
             want = "allow" if allowed else "reject"
             opt_id = next(
+                (o.get("optionId") for o in opts if str(o.get("kind", "")).lower() == preferred),
+                None,
+            ) or next(
                 (o.get("optionId") for o in opts if want in str(o.get("kind", "")).lower()),
                 None,
             )
@@ -833,12 +847,12 @@ class AgyBackend:
                 "当前 AGY 后端不支持运行中追加，将在下一轮投递",
             )
 
-    def _receive(self) -> dict[str, Any]:
-        deadline = time.monotonic() + self.timeout
+    def _receive(self, *, deadline: float | None = None) -> dict[str, Any]:
+        limit = time.monotonic() + self.timeout if deadline is None else deadline
         try:
             while True:
                 self._pump_control()
-                remaining = deadline - time.monotonic()
+                remaining = limit - time.monotonic()
                 if remaining <= 0:
                     raise queue.Empty
                 try:
@@ -850,8 +864,9 @@ class AgyBackend:
             self.close()
             raise ModelError(f"agy acp {self.timeout:.0f} 秒没有响应", retryable=True) from e
         if msg is None:
-            tail = " | ".join(self._stderr)[-200:]
-            self._proc = None
+            with self._stderr_lock:
+                tail = " | ".join(self._stderr)[-200:]
+            self.close()
             detail = f"（{tail}）" if tail else ""
             raise ModelError(f"agy acp 意外退出{detail}", retryable=True)
         return msg
@@ -859,22 +874,30 @@ class AgyBackend:
     def _read_loop(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         inbox = self._inbox
-        with proc.stdout:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    inbox.put(json.loads(line))
-                except json.JSONDecodeError:
-                    log.debug("忽略 agy 非 JSON 输出：%s", line[:200])
-        inbox.put(None)
+        try:
+            with proc.stdout:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        inbox.put(json.loads(line))
+                    except json.JSONDecodeError:
+                        log.debug("忽略 agy 非 JSON 输出：%s", line[:200])
+        except Exception:
+            log.debug("agy stdout 读取线程异常结束", exc_info=True)
+        finally:
+            inbox.put(None)
 
     def _read_stderr(self, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
             return
-        with proc.stderr:
-            for line in proc.stderr:
-                clean = line.strip()
-                if clean:
-                    self._stderr.append(clean)
+        try:
+            with proc.stderr:
+                for line in proc.stderr:
+                    clean = line.strip()
+                    if clean:
+                        with self._stderr_lock:
+                            self._stderr.append(clean)
+        except Exception:
+            log.debug("agy stderr 读取线程异常结束", exc_info=True)

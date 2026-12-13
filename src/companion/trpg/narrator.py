@@ -104,7 +104,10 @@ class Narrator:
             "本次程序结论": outcome[:1800],
         }
         content = dump(body)
-        budget = cfg.max_input_chars - len(PROMPT) - 80
+        persona_text = self.persona()
+        stable_tail = f"\n最多{cfg.narration_chars}字，不强行填满字数。"
+        stable = PROMPT + "\n" + persona_text + stable_tail
+        budget = cfg.max_input_chars - len(stable) - 20
         # 删除次要上下文，不截断JSON导致语义/权限标记丢失。
         while len(content) > budget and body["最近已提交事件"]:
             body["最近已提交事件"].pop(0)
@@ -118,7 +121,6 @@ class Narrator:
             content = dump(body)
         if len(content) > budget:
             return None
-        stable = PROMPT + "\n" + self.persona() + f"\n最多{cfg.narration_chars}字，不强行填满字数。"
         return [
             ChatMessage(
                 "system",

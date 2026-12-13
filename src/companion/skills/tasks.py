@@ -54,6 +54,11 @@ class TaskBook:
                 self._save(rows)
             return delivery.get(part)
 
+    def all_tasks(self) -> list[dict]:
+        """受锁返回全部任务快照（供本机控制台只读展示）。"""
+        with self._lock:
+            return [dict(r) for r in self._load().values()]
+
     def _load(self) -> dict[str, dict]:
         if not self.path.exists():
             return {}
