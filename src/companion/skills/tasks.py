@@ -156,16 +156,19 @@ class TaskBook:
     def runtime(self, task_id: str, method: str, params: dict) -> None:
         if method not in {"turn/started", "turn/completed", "thread/status/changed",
                           "item/started", "item/completed", "error", "request/approval",
-                          "request/input"}:
-            if method != "backend/changed":
-                return
+                          "request/input", "backend/changed", "session/update"}:
+            return
         with self._lock:
             rows = self._load()
             row = rows[task_id]
             if row["state"] not in ACTIVE:
                 return
             runtime = row.setdefault("runtime", {})
-            tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+            tid = (
+                params.get("threadId")
+                or params.get("sessionId")
+                or (params.get("thread") or {}).get("id")
+            )
             turn = params.get("turn") or {}
             if tid:
                 runtime["thread_id"] = tid
@@ -178,6 +181,23 @@ class TaskBook:
             if method == "backend/changed":
                 runtime["backend"] = params.get("backend", "unknown")
                 phase = "生成中"
+            elif method == "session/update":
+                # 统一兼容 AGY ACP 的 session/update 运行态进度上报
+                upd_kind = str(params.get("sessionUpdate") or "")
+                if upd_kind:
+                    runtime["item_type"] = upd_kind
+                if upd_kind == "tool_call":
+                    phase = "执行工具中"
+                elif upd_kind == "tool_call_update":
+                    if params.get("status") == "completed":
+                        row["steps"] += 1
+                        phase = "生成中"
+                    else:
+                        phase = "执行工具中"
+                elif upd_kind in {"agent_thought_chunk", "plan"}:
+                    phase = "思考中"
+                elif upd_kind == "agent_message_chunk":
+                    phase = "生成中"
             item = params.get("item") or {}
             if method == "item/started":
                 kind = item.get("type", "unknown")

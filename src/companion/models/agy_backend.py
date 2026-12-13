@@ -18,13 +18,9 @@ import json
 import logging
 import mimetypes
 import os
-import queue
 import re
 import shutil
-import subprocess
-import threading
 import time
-from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -34,10 +30,11 @@ from uuid import uuid4
 from companion import __version__
 from companion.fs import atomic_write_text
 from companion.models.agy_mcp import LocalMcpBridge
-from companion.models.codex_app_server import INSTRUCTIONS, render_prompt
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
+from companion.models.protocol import INSTRUCTIONS, render_prompt
 from companion.models.runtime import Observer, RunControl, ToolSet
 from companion.models.sessions import ChatSessions
+from companion.models.stdio_rpc import StdioJsonRpcProcess
 
 log = logging.getLogger(__name__)
 
@@ -230,9 +227,12 @@ def _find_brain_image(brain_root: Path, session_id: str, reply: str) -> Path | N
     return None
 
 
-class AgyBackend:
+class AgyBackend(StdioJsonRpcProcess):
     supports_runtime_hooks = True
     supports_rate_limits = False
+    _rpc_label = "agy acp"
+    _capture_stderr = True
+    _include_jsonrpc_version = True
 
     def __init__(
         self,
@@ -252,25 +252,13 @@ class AgyBackend:
         enable_native_tools: bool = True,
         gemini_home: Path | None = None,
     ) -> None:
+        self._init_rpc(command=command, workdir=workdir, timeout=timeout, env=env)
         self.name = name
         self.instructions = instructions
-        self._env = env
         self.app_data_dir = app_data_dir
         self.model = model
         self.effort = effort
-        self.timeout = timeout
-        self._command = command
-        self._workdir = workdir
         self._gemini_home = gemini_home or (Path.home() / ".gemini")
-        self._proc: subprocess.Popen[str] | None = None
-        self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
-        self._stderr: deque[str] = deque(maxlen=30)
-        self._stderr_lock = threading.Lock()
-        self._next_id = 0
-        self._reader: threading.Thread | None = None
-        self._stderr_reader: threading.Thread | None = None
-        self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
         self.last_rate_limits = None
         self.sessions = sessions
         self.persistent_chats = persistent_chats
@@ -278,11 +266,7 @@ class AgyBackend:
         self.native_tools_supported = enable_native_tools
         self._mcp: LocalMcpBridge | None = None
         self._loaded: set[str] = set()
-        self._observer: Observer | None = None
         self._active_session: str | None = None
-        self._control: RunControl | None = None
-        self._control_sent: set[str] = set()
-        self._interrupt_sent = False
 
     @classmethod
     def from_agy(
@@ -327,31 +311,8 @@ class AgyBackend:
         if self._proc is not None and self._proc.poll() is None:
             return
         self._loaded.clear()
-        self._stderr.clear()
         self._workdir.mkdir(parents=True, exist_ok=True)
-        try:
-            self._proc = subprocess.Popen(
-                self._command,
-                cwd=self._workdir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=self._env,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except OSError as e:
-            raise ModelError(f"无法启动 agy acp：{e}", retryable=True) from e
-        self._inbox = queue.Queue()
-        self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
-        self._stderr_reader = threading.Thread(
-            target=self._read_stderr, args=(self._proc,), daemon=True
-        )
-        self._reader.start()
-        self._stderr_reader.start()
+        self._spawn_process()
         try:
             self._request(
                 "initialize",
@@ -369,21 +330,7 @@ class AgyBackend:
         self._loaded.clear()
         self._active_session = None
         self._control = None
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        for t in (self._reader, self._stderr_reader):
-            if t is not None:
-                t.join(timeout=5)
+        self._close_process()
         mcp, self._mcp = self._mcp, None
         if mcp is not None:
             mcp.close()
@@ -764,33 +711,8 @@ class AgyBackend:
             else:
                 self._handle_side_message(msg)
 
-    def _send(self, message: dict[str, Any]) -> None:
-        try:
-            with self._send_lock:
-                proc = self._proc
-                if proc is None or proc.stdin is None:
-                    raise ModelError("agy acp 进程未启动", retryable=True)
-                proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-        except (OSError, ValueError) as e:
-            raise ModelError(f"agy acp 已退出：{e}", retryable=True) from e
-
-    def _request(
-        self, method: str, params: dict[str, Any], *, timeout: float | None = None
-    ) -> dict[str, Any]:
-        self._next_id += 1
-        request_id = self._next_id
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        while True:
-            msg = self._receive(deadline=deadline)
-            if msg.get("id") == request_id and "method" not in msg:
-                if "error" in msg:
-                    err = msg["error"]
-                    text = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                    raise ModelError(f"{method} 失败：{text}", retryable=_is_retryable(text))
-                return msg.get("result") or {}
-            self._handle_side_message(msg)
+    def _is_retryable_error(self, text: str) -> bool:
+        return _is_retryable(text)
 
     def _handle_side_message(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -826,10 +748,6 @@ class AgyBackend:
             }
         )
 
-    def _observe(self, method: str, params: dict[str, Any]) -> None:
-        if self._observer is not None:
-            self._observer(method, params)
-
     def _pump_control(self) -> None:
         control = self._control
         if control is None or not self._active_session:
@@ -846,58 +764,3 @@ class AgyBackend:
                 False,
                 "当前 AGY 后端不支持运行中追加，将在下一轮投递",
             )
-
-    def _receive(self, *, deadline: float | None = None) -> dict[str, Any]:
-        limit = time.monotonic() + self.timeout if deadline is None else deadline
-        try:
-            while True:
-                self._pump_control()
-                remaining = limit - time.monotonic()
-                if remaining <= 0:
-                    raise queue.Empty
-                try:
-                    msg = self._inbox.get(timeout=min(1.0, remaining))
-                except queue.Empty:
-                    continue
-                break
-        except queue.Empty as e:
-            self.close()
-            raise ModelError(f"agy acp {self.timeout:.0f} 秒没有响应", retryable=True) from e
-        if msg is None:
-            with self._stderr_lock:
-                tail = " | ".join(self._stderr)[-200:]
-            self.close()
-            detail = f"（{tail}）" if tail else ""
-            raise ModelError(f"agy acp 意外退出{detail}", retryable=True)
-        return msg
-
-    def _read_loop(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
-        inbox = self._inbox
-        try:
-            with proc.stdout:
-                for line in proc.stdout:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        inbox.put(json.loads(line))
-                    except json.JSONDecodeError:
-                        log.debug("忽略 agy 非 JSON 输出：%s", line[:200])
-        except Exception:
-            log.debug("agy stdout 读取线程异常结束", exc_info=True)
-        finally:
-            inbox.put(None)
-
-    def _read_stderr(self, proc: subprocess.Popen[str]) -> None:
-        if proc.stderr is None:
-            return
-        try:
-            with proc.stderr:
-                for line in proc.stderr:
-                    clean = line.strip()
-                    if clean:
-                        with self._stderr_lock:
-                            self._stderr.append(clean)
-        except Exception:
-            log.debug("agy stderr 读取线程异常结束", exc_info=True)

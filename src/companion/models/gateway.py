@@ -16,13 +16,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from companion.models.codex_app_server import RateLimits
 from companion.models.openai_compat import (
     ChatMessage,
     ChatResult,
     ModelError,
     OpenAICompatClient,
 )
+from companion.models.protocol import RateLimits
 from companion.models.runtime import Observer, RunControl, ToolSet
 from companion.models.sessions import ChatSessions
 from companion.models.usage import UsageLedger, estimate_cost

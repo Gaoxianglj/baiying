@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from companion.markdown_utils import extract_section as extract_section
 from companion.memory.layout import MemoryLayout
 from companion.models.openai_compat import ModelError
 
@@ -38,20 +39,6 @@ SELF_IMAGE_SECTION = "我想象中的自己"
 
 class ImageGenerator(Protocol):
     def generate_image(self, prompt: str, references: Sequence[Path] = ()) -> tuple[Path, str]: ...
-
-
-def extract_section(markdown: str, heading_keyword: str) -> str:
-    """提取 Markdown 中标题包含 heading_keyword 的那一节正文。"""
-    lines = markdown.splitlines()
-    for i, line in enumerate(lines):
-        if line.startswith("## ") and heading_keyword in line:
-            body: list[str] = []
-            for nxt in lines[i + 1 :]:
-                if nxt.startswith("## "):
-                    break
-                body.append(nxt)
-            return "\n".join(body).strip()
-    return ""
 
 
 def normalize_outfit_text(text: str) -> str:

@@ -435,13 +435,6 @@ class ContextAssembler:
             + "\n".join(lines),
         )
 
-    def _shared_recent(
-        self, person_id: str, body: str, channel: str, query: str, now: datetime
-    ) -> str:
-        return self._format_shared_recent(
-            self._shared_recent_events(person_id, body, channel, query, now)
-        )
-
     def mark_recalled(self, bundle: ContextBundle, now: datetime | None = None) -> None:
         for r in bundle.recalled:
             try:

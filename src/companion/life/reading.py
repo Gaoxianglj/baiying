@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from companion.life.days import DayBook, day_key
+from companion.markdown_utils import extract_section_lines
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ChatMessage, ModelError
 
@@ -119,16 +120,7 @@ class ReadingState:
 
 
 def _reading_section_lines(preferences_text: str) -> list[str]:
-    lines = preferences_text.splitlines()
-    for i, line in enumerate(lines):
-        if line.strip() == _SECTION_TITLE:
-            body: list[str] = []
-            for item in lines[i + 1 :]:
-                if item.startswith("## "):
-                    break
-                body.append(item)
-            return body
-    return []
+    return extract_section_lines(preferences_text, exact_title=_SECTION_TITLE)
 
 
 def extract_reading_authors(preferences_text: str) -> list[str]:

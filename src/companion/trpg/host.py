@@ -13,6 +13,7 @@ from companion.models.openai_compat import ChatMessage
 from companion.skills.base import SkillError
 from companion.trpg import rules
 from companion.trpg.dialogue import Dialogue
+from companion.trpg.helpers import parse_json_object
 from companion.trpg.host_rules import actions_for, choose_action, is_barred
 from companion.trpg.narrator import Narrator
 from companion.trpg.store import dump, uid
@@ -130,31 +131,6 @@ class Host:
     @staticmethod
     def is_quick_control(description):
         return is_query(description) or normalize(description) in PAUSE | STATUS | SAVE
-
-    def route(self, ctx, description):
-        if not self.c.config.trpg.enabled or not self.c.config.skills.enabled:
-            return None
-        if not self.store.path.exists():
-            return None
-        try:
-            campaign = self.service.campaign(ctx)
-        except SkillError:
-            return None
-        if not self.enabled(campaign):
-            return None
-        if ctx.channel != campaign["channel"] or ctx.body != campaign["body"]:
-            return None
-        role = self.service.role(campaign, ctx)
-        if role not in {"player", "kp"}:
-            if self.is_control(description):
-                raise SkillError("只有本团登记玩家或管理员能请求主持；旁观者仍可日常聊天")
-            return None
-        has_card = bool(campaign["state"]["members"][ctx.person_id].get("character"))
-        if self.is_control(description) or (
-            campaign["status"] == "active" and has_card and self.c.config.trpg.auto_route
-        ):
-            return self.handle(ctx, description)
-        return None
 
     def _ctx(self, ctx, campaign, suffix):
         internal = self.service.host_context(campaign, ctx)
@@ -512,12 +488,12 @@ class Host:
         if raw.startswith("（"):
             raise SkillError(raw)
         try:
-            result = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
+            result = parse_json_object(raw)
         except ValueError:
             raise SkillError(
                 "专用主持模型暂未返回有效裁定；进度与骰点未变，可稍后重试或查看状态"
             ) from None
-        return result if isinstance(result, dict) and result.get("action_id") else None
+        return result if result.get("action_id") else None
 
     def _execute(self, ctx, campaign, plan, version, description):
         kind, cid = plan["type"], campaign["id"]

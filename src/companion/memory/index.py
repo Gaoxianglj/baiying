@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 import numpy as np
@@ -156,9 +156,15 @@ class Strength:
 
 
 class MemoryIndex:
-    def __init__(self, layout: MemoryLayout) -> None:
+    def __init__(
+        self,
+        layout: MemoryLayout,
+        *,
+        memory_filter: Callable[[Any], bool] | None = None,
+    ) -> None:
         self._path = layout.index_path
         self._policy_path = layout.root.parent / "run/trpg-protected.json"
+        self._memory_filter = memory_filter
         self._lock = threading.RLock()
         self._vec_cache: dict[str, tuple[list[tuple[MemoryKind, str]], np.ndarray]] = {}
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
@@ -177,6 +183,8 @@ class MemoryIndex:
             self._conn.close()
 
     def is_public(self, record) -> bool:
+        if self._memory_filter is not None:
+            return self._memory_filter(record)
         from companion.trpg.policy import public_memory
         return public_memory(record, self._policy_path)
 

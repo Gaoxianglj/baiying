@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import threading
 import time
 from datetime import datetime
@@ -9,6 +8,7 @@ from datetime import datetime
 from companion.models.factory import build_gateway
 from companion.models.openai_compat import ChatMessage, ModelError
 from companion.models.runtime import RunControl
+from companion.trpg.helpers import parse_json_object
 from companion.trpg.host_rules import actions_for
 from companion.trpg.store import dump, uid
 
@@ -320,11 +320,9 @@ class Narrator:
         )
         raw = self.generate(campaign["id"], messages, request, "trpg_intent")
         try:
-            result = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
+            result = parse_json_object(raw)
         except (ValueError, AttributeError):
             return raw if raw.startswith("（") else "请KP补充裁定或选择当前场景的行动编号。"
-        if not isinstance(result, dict):
-            return "未取得明确行动，请给出行动编号。"
         key = result.get("action_id")
         selected = next((a for a in choices if a["id"] == key), None)
         if selected:

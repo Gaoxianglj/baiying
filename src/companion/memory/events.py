@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -51,8 +51,14 @@ class EventLog:
 
     _MAX_CACHED_MONTHS = 2
 
-    def __init__(self, events_dir: Path) -> None:
+    def __init__(
+        self,
+        events_dir: Path,
+        *,
+        event_filter: Callable[[Event], bool] | None = None,
+    ) -> None:
         self._dir = events_dir
+        self._event_filter = event_filter
         self._lock = threading.RLock()
         # 文件名 → (mtime_ns, size, list[Event])；最多缓存最近 2 个月，控制内存占用
         self._month_cache: dict[str, tuple[int, int, list[Event]]] = {}
@@ -129,12 +135,16 @@ class EventLog:
             self._month_cache[path.name] = (st.st_mtime_ns, st.st_size, parsed)
             return list(parsed)
 
+    def _is_public_event(self, event: Event) -> bool:
+        if self._event_filter is not None:
+            return self._event_filter(event)
+        from companion.trpg.policy import public_event
+
+        return public_event(event, self._dir.parent.parent / "run/trpg-protected.json")
+
     def iter_events(self, since: datetime | None = None,
                     *, include_private: bool = False) -> Iterator[Event]:
         """按文件（月份）顺序读出事件。损坏的行（如写到一半断电）记录警告后跳过。"""
-        from companion.trpg.policy import public_event
-
-        policy = self._dir.parent.parent / "run/trpg-protected.json"
         since_month = f"{since.astimezone(UTC):%Y-%m}" if since is not None else None
         with self._lock:
             paths = sorted(self._dir.glob("*.jsonl")) if self._dir.exists() else []
@@ -144,6 +154,6 @@ class EventLog:
             for event in self._load_month(path):
                 if since is not None and event.ts < since:
                     continue
-                if not include_private and not public_event(event, policy):
+                if not include_private and not self._is_public_event(event):
                     continue
                 yield event

@@ -914,11 +914,6 @@ class Service:
             raise SkillError("当前仍在战斗，先处理对手或撤离，再进行搜索和治疗")
         if not rules.can_act(card):
             raise SkillError("角色当前不能自行行动，白璎须先处理状态")
-        if conn.execute(
-            "SELECT id FROM checks WHERE campaign=? AND actor=? AND status IN ('ready','rolled')",
-            (campaign["id"], ctx.person_id),
-        ).fetchone():
-            raise SkillError("先确认当前检定或决定幸运，原请求不会重投")
         if any(card["items"].get(k, 0) < v for k, v in action.get("items", {}).items()):
             raise SkillError("所需物品不在角色当前物品栏")
         if action.get("any_item") and not any(card["items"].get(k, 0) for k in action["any_item"]):

@@ -53,13 +53,23 @@ class LocalMcpBridge:
             def log_message(self, format: str, *args: Any) -> None:
                 del format, args
 
+            def _drain_small_body(self) -> None:
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return
+                if 0 < n <= 65536:
+                    self.rfile.read(n)
+
             def do_POST(self) -> None:  # noqa: N802
                 if urlparse(self.path).path != "/mcp":
+                    self._drain_small_body()
                     self._send_empty(404)
                     return
                 auth = self.headers.get("Authorization", "")
                 expected = f"Bearer {bridge.token}"
                 if not secrets.compare_digest(auth, expected):
+                    self._drain_small_body()
                     self._send_empty(401)
                     return
                 try:

@@ -6,8 +6,12 @@ import sqlite3
 from pathlib import Path
 
 from companion.config import Config
-from companion.models.agy_backend import AgyBackend
-from companion.models.codex_app_server import CodexAppServerBackend
+from companion.models.agy_backend import (
+    AGY_IMAGE_INSTRUCTIONS,
+    AGY_LIFE_INSTRUCTIONS,
+    AgyBackend,
+)
+from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
 from companion.models.gateway import ModelGateway, PricedBackend, SubscriptionBackend
 from companion.models.openai_compat import ModelError, OpenAICompatClient
 from companion.models.sessions import ChatSessions
@@ -138,6 +142,88 @@ def build_gateway(config: Config, *, task_mode: bool = False,
         fallback=fallback,
         local=local,
         ledger=UsageLedger(config.data_dir / "usage.jsonl"),
+    )
+
+
+def active_subscription_provider(config: Config, gateway: ModelGateway) -> str:
+    """返回当前网关活跃的订阅引擎名（'codex' / 'agy' / 'none'）。"""
+    sub = config.models.subscription
+    active = gateway.active_subscription()
+    if active is not None and active is gateway.backup_subscription:
+        return sub.backup_provider
+    if active is not None:
+        return sub.provider
+    if gateway.subscription is None and sub.backup_provider != "none":
+        return sub.backup_provider
+    return sub.provider
+
+
+def build_image_backend(
+    config: Config,
+    provider: str,
+    *,
+    timeout: float,
+) -> SubscriptionBackend:
+    """按引擎名构建独立的画图订阅后端（Codex 或 AGY）。"""
+    sub = config.models.subscription
+    if provider == "agy":
+        return AgyBackend.from_agy(
+            sub.agy_command,
+            config.data_dir / "agy-image",
+            app_data_dir=f"{sub.agy_app_data_dir}-image",
+            model=sub.agy_model,
+            effort="low",
+            timeout=timeout,
+            instructions=AGY_IMAGE_INSTRUCTIONS,
+            settings_profile="image",
+            persistent_chats=False,
+            enable_native_tools=False,
+        )
+    return CodexAppServerBackend.from_codex(
+        sub.codex_command,
+        config.data_dir / "codex-image",
+        codex_home=sub.codex_home,
+        overrides=talk_only_overrides(image=True),
+        model=sub.model,
+        effort="low",
+        timeout=timeout,
+    )
+
+
+def build_life_backend(
+    config: Config,
+    provider: str,
+    *,
+    persona_name: str,
+    instructions: str,
+    timeout: float,
+) -> SubscriptionBackend:
+    """按引擎名构建自主活动专用的订阅后端（支持联网与生图）。"""
+    sub = config.models.subscription
+    if provider == "agy":
+        return AgyBackend.from_agy(
+            sub.agy_command,
+            config.data_dir / "agy-life",
+            app_data_dir=f"{sub.agy_app_data_dir}-life",
+            model=sub.agy_model,
+            effort="low",
+            timeout=timeout,
+            name="life",
+            instructions=AGY_LIFE_INSTRUCTIONS.format(name=persona_name),
+            settings_profile="life",
+            persistent_chats=False,
+            enable_native_tools=False,
+        )
+    return CodexAppServerBackend.from_codex(
+        sub.codex_command,
+        config.data_dir / "codex-life",
+        codex_home=sub.codex_home,
+        overrides=talk_only_overrides(image=True, web=True),
+        model=sub.model,
+        effort="low",
+        timeout=timeout,
+        name="life",
+        instructions=instructions.format(name=persona_name),
     )
 
 

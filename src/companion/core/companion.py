@@ -6,7 +6,6 @@ import contextlib
 import json
 import logging
 import random
-import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,12 +14,34 @@ from pathlib import Path
 
 from companion import media
 from companion.config import Config
-from companion.core.actions import Actions, split_actions
+from companion.core.actions import Actions
 from companion.core.context import _STYLE_RULES, ContextAssembler, ContextBundle
 from companion.core.extract import Extraction, SessionExtractor, ended, split_sessions
 from companion.core.ingest import Ingest
 from companion.core.lexicon_learn import LexiconLearner, LexiconLearnReport
+from companion.core.promises import (
+    PROMISE_SAFE_SKILLS as PROMISE_SAFE_SKILLS,
+)
+from companion.core.promises import (
+    REMINDER_LATE as REMINDER_LATE,
+)
+from companion.core.promises import (
+    PromiseOutcome as PromiseOutcome,
+)
+from companion.core.promises import (
+    PromiseRunner,
+)
 from companion.core.retrieval import Embedder, HybridRetriever, sync_vectors
+from companion.core.turn import (
+    IMAGE_REF_NOTE as IMAGE_REF_NOTE,
+)
+from companion.core.turn import (
+    SILENT_MARK as SILENT_MARK,
+)
+from companion.core.turn import (
+    TurnRunner,
+    clean_reply,
+)
 from companion.life import Life, split_mood
 from companion.life.activities import (
     LIFE_INSTRUCTIONS,
@@ -34,9 +55,12 @@ from companion.memory.events import Event
 from companion.memory.index import Fact, MemoryIndex, MemoryKind
 from companion.memory.layout import MemoryLayout, commit_memory, ensure_gitignore, update_manifest
 from companion.memory.lexicon import LexiconBook
-from companion.models.agy_backend import AGY_LIFE_INSTRUCTIONS, AgyBackend
-from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
-from companion.models.factory import build_embedder, build_gateway
+from companion.models.factory import (
+    active_subscription_provider,
+    build_embedder,
+    build_gateway,
+    build_life_backend,
+)
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
 from companion.skills import Skill, SkillCall, SkillContext, SkillResult, Skills
@@ -44,61 +68,17 @@ from companion.skills.background import run_background
 from companion.skills.base import MARKER, SkillError
 from companion.skills.builtin import build_skills
 from companion.skills.files import SendFile
-from companion.skills.native import NativeSkills
 from companion.skills.reminder import Promise, PromiseBook, Reminder, ReminderBook
 from companion.skills.search import WebSearch
 from companion.skills.tasks import TaskBook, TaskControl
 from companion.skills.trpg import Trpg
-from companion.stickers import Sticker, StickerBook, is_animated, split_sticker
+from companion.stickers import Sticker, StickerBook, is_animated
 from companion.trpg.controller import Controller as TrpgController
+from companion.trpg.policy import public_event, public_memory, registry
 
 log = logging.getLogger(__name__)
 
 _CURSOR = "extract_cursor:"
-SILENT_MARK = re.compile(r"[【\[]\s*(不回复|SILENT)\s*[】\]]", re.IGNORECASE)
-IMAGE_REF_NOTE = re.compile(r"（图片编号：[^）]*）")  # 程序标的，万一被她照抄了也不发出去
-
-
-REMINDER_LATE = timedelta(minutes=5)  # 迟了超过这么久，就让她说明迟到了
-PROMISE_SAFE_SKILLS = {
-    "search",
-    "image",
-    "pictures",
-    "files",
-    "send_files",
-    "read_files",
-    "export_text",
-    "write_files",
-    "find_files",
-    "history",
-    "document_pages",
-}
-_PACT_QUERY_RE = re.compile(
-    r"约定|约好|一言为定|以后每天|每天都?(?:画|写|发|记|存|提醒|叫)|"
-    r"每(?:周|星期)[一二三四五六日天]?都?(?:画|写|发|记|存|提醒|叫)|"
-    r"以后(?:别|不要|不许)(?:再)?(?:发|提|说)"
-)
-_PACT_ACCEPT_RE = re.compile(
-    r"约好|一言为定|记下(?:了|啦|这个约定)|以后每天|每天都|每周都|绝不(?:会)?(?:再)?发|不会再发"
-)
-_PACT_CANCEL_QUERY_RE = re.compile(
-    r"(?:解除|取消|停掉|不用再|别再|先停).{0,12}(?:约定|提醒|画|花册|写)"
-)
-_PACT_CANCEL_ACCEPT_RE = re.compile(r"解除|取消|停下|先停|不画了|不再提醒|那就先不")
-_UNFULFILLED_SEARCH_RE = re.compile(
-    r"(?:我|先|得|去).{0,4}(?:查一下|查查|搜一下|搜搜|查一查|搜一搜)"
-)
-
-
-@dataclass
-class PromiseOutcome:
-    ok: bool = True
-    text: str = ""
-    sticker: Sticker | None = None
-    images: list[Path] = field(default_factory=list)
-    files: list[Path] = field(default_factory=list)
-    summary: str = ""
-    defer_minutes: int = 0
 _GREETINGS = {
     "morning": "（现在是早上，你想主动跟{who}说声早安。可以顺口提一句今天打算做什么；"
     "一两句话，别连着问问题。）",
@@ -202,11 +182,18 @@ class Companion:
         self.name = config.persona.name
         self.lock = threading.RLock()
         self.layout = MemoryLayout(config.memory_dir)
-        self.ingest = Ingest(self.layout)
+        policy_path = registry(config.data_dir)
+        self.ingest = Ingest(
+            self.layout,
+            event_filter=lambda e: public_event(e, policy_path),
+        )
         ensure_gitignore(self.layout)
         self.people = self.ingest.people
         self.log = self.ingest.log
-        self.index = MemoryIndex(self.layout)
+        self.index = MemoryIndex(
+            self.layout,
+            memory_filter=lambda r: public_memory(r, policy_path),
+        )
         self.people.on_merge = self.index.merge_person
         self.embedder = embedder if embedder is not None else build_embedder(config)
         self.gateway = gateway if gateway is not None else build_gateway(config)
@@ -287,6 +274,8 @@ class Companion:
             + _STYLE_RULES
         )
         self.skills.all.append(Trpg(self.trpg))
+        self._turn_runner = TurnRunner(self)
+        self._promise_runner = PromiseRunner(self)
 
     def _background_work(self, task: str, ctx: SkillContext) -> SkillResult:
         return run_background(
@@ -414,14 +403,14 @@ class Companion:
             show_image_refs=self.skills.can_use("看图", skill_ctx),
         )
         result, calls = self._chat_with_skills(bundle, skill_ctx, on_interim)
-        text = self._take_mood(
-            self.skills.strip_markers(result.text), channel, incoming.actor.person_id, now
+        cleaned = clean_reply(
+            result.text,
+            strip_markers=self.skills.strip_markers,
+            take_mood=lambda t: self._take_mood(t, channel, incoming.actor.person_id, now),
+            strip_image_ref=True,
+            clear_on_silent=True,
         )
-        text = IMAGE_REF_NOTE.sub("", text)
-        text, wanted = split_sticker(text)
-        text, actions = split_actions(text)
-        if SILENT_MARK.search(text):  # 说了不回复：话和表情包都不发，但回应、戳一戳照做
-            text, wanted = "", None
+        text, wanted, actions = cleaned.text, cleaned.wanted_sticker, cleaned.actions
         images = [p for c in calls for p in c.images]
         files = [p for c in calls for p in c.files]
         sticker_only = not (text.strip() or actions or images or files)
@@ -433,7 +422,7 @@ class Companion:
         if not images and not files and not actions and not text.strip() and sticker is None:
             return Reply("", result, bundle, incoming, None, silent=True, skill_calls=calls,
                          skill_ctx=skill_ctx)  # fmt: skip
-        text = SILENT_MARK.sub("", text).strip()
+        text = text.strip()
         self.context.mark_recalled(bundle, now=now)
         meta: dict[str, object] = {
             "backend": result.backend,
@@ -468,185 +457,7 @@ class Companion:
         on_interim: Callable[[str], None] | None,
     ) -> tuple[ChatResult, list[SkillCall]]:
         """生成回复；她写了技能标记就执行，把结果交回给她，直到她给出最终回复。"""
-        messages = list(bundle.messages)
-        calls: list[SkillCall] = []
-        temporary: list[Path] = []  # 这一轮说完就删的图（屏幕、剪贴板）
-        session_key = bundle.session_key
-        session_messages = list(bundle.session_messages or messages)
-        session_bootstrap = list(session_messages)
-        turn_tail = [
-            m for m in (bundle.session_messages or []) if m.role == "system" and m.event_id is None
-        ]
-        session_prefix_and_history = [
-            m
-            for m in (bundle.session_messages or messages)
-            if not (m.role == "system" and m.event_id is None)
-        ]
-
-        def native_result(call: SkillCall, outcome: SkillResult) -> None:
-            calls.append(call)
-
-        bridge = (
-            NativeSkills(self.skills, ctx, native_result)
-            if ctx and self.config.models.subscription.native_tools
-            else None
-        )
-        discovery_retry = False
-        promise_retry = False
-        search_retry = False
-        rounds = 0
-        consecutive_failures = 0
-        try:
-            while True:
-                rounds += 1
-                if ctx and ctx.stop_event and ctx.task_id and ctx.stop_event.is_set():
-                    raise SkillError("任务已停止")
-                group_prefer = self._group_prefer(ctx)
-                result = self.gateway.chat(
-                    messages,
-                    purpose="chat",
-                    session_key=session_key,
-                    session_messages=session_messages,
-                    session_bootstrap=session_bootstrap,
-                    tools=bridge.tools if bridge else None,
-                    **({"prefer": group_prefer} if group_prefer is not None else {}),
-                )
-                found = self.skills.find(result.text, ctx)
-                if found is None or rounds >= 50 or consecutive_failures >= 5:
-                    if found is not None:
-                        log.warning(
-                            "单轮对话技能链触发熔断（%d 轮，连续失败 %d 次），提前结束",
-                            rounds,
-                            consecutive_failures,
-                        )
-                        return result, calls
-                    file_request = bool(
-                        ctx
-                        and re.search(
-                            r"(?:读|找|打开|载入|导入|使用|用这|用之前|能看到|看得到|还记得|查).{0,35}"
-                            r"(?:文件|附件|规则|模板|人物卡|角色卡|这份|这些)|\.(?:pdf|xlsx|md|docx|zip)",
-                            ctx.query,
-                            re.I,
-                        )
-                    )
-                    refusing_file = re.search(
-                        r"看不到|读不到|重新.{0,8}(?:上传|发送|附上)|补发|贴.{0,8}(?:正文|内容)|没有.{0,8}正文",
-                        result.text,
-                    )
-                    used_discovery = any(
-                        c.skill == "find_files" or (c.skill == "read_files" and c.ok) for c in calls
-                    )
-                    if (
-                        file_request
-                        and refusing_file
-                        and not used_discovery
-                        and not discovery_retry
-                    ):
-                        discovery_retry = True
-                        reminder = ChatMessage(
-                            "skill",
-                            "请先在当前聊天调用找文件或看目录并读取实际资料；"
-                            "若本地缺少且提供了群文件工具，再查当前QQ群文件。完成查找前不要要求重传或贴正文。",
-                        )
-                        messages.append(reminder)
-                        session_messages = (
-                            [reminder, *turn_tail]
-                            if result.raw.get("session_key") == session_key and session_key
-                            else [*session_prefix_and_history, reminder, *turn_tail]
-                        )
-                        session_bootstrap.append(reminder)
-                        continue
-                    if (
-                        ctx
-                        and not promise_retry
-                        and self.skills.can_use("约定", ctx)
-                        and not any(c.skill == "reminders" for c in calls)
-                    ):
-                        missed_create = bool(
-                            _PACT_QUERY_RE.search(ctx.query) and _PACT_ACCEPT_RE.search(result.text)
-                        )
-                        missed_cancel = bool(
-                            self.reminders.pending(ctx.channel)
-                            and _PACT_CANCEL_QUERY_RE.search(ctx.query)
-                            and _PACT_CANCEL_ACCEPT_RE.search(result.text)
-                        )
-                        if missed_create or missed_cancel:
-                            promise_retry = True
-                            nudge = ChatMessage(
-                                "skill",
-                                "你刚才在回复里答应了建立、调整或解除约定，但还没有调用【约定】、"
-                                "【修改约定】或【解除约定】写入约定本。若确实达成了约定或解约，"
-                                "请先调用对应工具再回复；若无需变更约定本，请直接给出回复且不要口头承诺自动执行。",
-                            )
-                            messages.append(nudge)
-                            session_messages = (
-                                [nudge, *turn_tail]
-                                if result.raw.get("session_key") == session_key and session_key
-                                else [*session_prefix_and_history, nudge, *turn_tail]
-                            )
-                            session_bootstrap.append(nudge)
-                            continue
-                    if (
-                        ctx
-                        and not search_retry
-                        and self.skills.can_use("搜索", ctx)
-                        and not any(c.skill == "search" for c in calls)
-                        and _UNFULFILLED_SEARCH_RE.search(result.text)
-                    ):
-                        search_retry = True
-                        nudge = ChatMessage(
-                            "skill",
-                            "你刚才说要去查一下，但还没有调用搜索工具。请立刻静默调用"
-                            "【搜索：关键词】（标记前不要写过渡语），拿到真实结果后再自然回复。",
-                        )
-                        messages.append(nudge)
-                        session_messages = (
-                            [nudge, *turn_tail]
-                            if result.raw.get("session_key") == session_key and session_key
-                            else [*session_prefix_and_history, nudge, *turn_tail]
-                        )
-                        session_bootstrap.append(nudge)
-                        continue
-                    return result, calls
-                before, skill, marker, arg = found
-                assert ctx is not None
-                interim = split_actions(split_sticker(split_mood(before)[0])[0])[0]
-                interim = SILENT_MARK.sub("", interim).strip()
-                if interim:
-                    interim_event = self.ingest.record_self(
-                        body=ctx.body, channel=ctx.channel, content=interim, ts=ctx.now
-                    )
-                    self.gateway.note_response(result, interim_event.id)
-                    if on_interim is not None:
-                        on_interim(interim)
-                call, outcome = self.skills.run(skill, marker, arg, ctx)
-                calls.append(call)
-                consecutive_failures = 0 if outcome.ok else consecutive_failures + 1
-                if outcome.temporary:
-                    temporary += outcome.view
-                if outcome.temporary or skill.name in ("screen", "clipboard"):
-                    # 临时图片、剪贴板文字都不进入持久 rollout，继续使用原来的完整本轮提示词。
-                    session_key = None
-                said = before + (f"【{marker}：{arg}】" if arg else f"【{marker}】")
-                messages += [
-                    ChatMessage("assistant", said),
-                    ChatMessage(
-                        "skill",
-                        self.skills.feedback(skill, marker, outcome),
-                        images=tuple(outcome.view),
-                    ),
-                ]
-                session_bootstrap += messages[-2:]
-                # 原生线程已保存它自己的回复与设定，只补交最新技能结果与本轮精简页脚。
-                session_messages = (
-                    [*messages[-1:], *turn_tail]
-                    if result.raw.get("session_key") == session_key and session_key
-                    else [*session_prefix_and_history, *messages[-2:], *turn_tail]
-                )
-        finally:
-            for path in temporary:
-                with contextlib.suppress(OSError):
-                    path.unlink(missing_ok=True)
+        return self._turn_runner.chat_with_skills(bundle, ctx, on_interim)
 
     def deliver(
         self, body: str, channel: str, result: SkillResult, now: datetime | None = None
@@ -715,11 +526,13 @@ class Companion:
                 **({"prefer": group_prefer} if group_prefer is not None else {}),
             )
             files = self._files_in(answer.text, sender, ctx)
-            text = self._take_mood(
-                self.skills.strip_markers(answer.text), ctx.channel, ctx.person_id, None
+            cleaned = clean_reply(
+                answer.text,
+                strip_markers=self.skills.strip_markers,
+                take_mood=lambda t: self._take_mood(t, ctx.channel, ctx.person_id, None),
+                strip_image_ref=False,
             )
-            text = split_actions(split_sticker(text)[0])[0]
-            text = SILENT_MARK.sub("", text).strip()
+            text = cleaned.text
         except ModelError as e:
             log.warning("转述任务结果失败：%s", e)
             text = ""
@@ -812,11 +625,15 @@ class Companion:
             log.warning("主动开口失败：%s", e)
             self.life.owner.record(now, kind, "", skipped=True)
             return None
-        text = self._take_mood(self.skills.strip_markers(result.text), channel, person_id, now)
-        text, wanted = split_sticker(text)
-        text, actions = split_actions(text)
+        cleaned = clean_reply(
+            result.text,
+            strip_markers=self.skills.strip_markers,
+            take_mood=lambda t: self._take_mood(t, channel, person_id, now),
+            strip_image_ref=False,
+        )
+        text, wanted, actions = cleaned.text, cleaned.wanted_sticker, cleaned.actions
         actions.reaction, actions.poke = None, False  # 主动开口时没有可回应、可戳的消息
-        if SILENT_MARK.search(text) or not (text.strip() or actions.voice):
+        if cleaned.silent or not (text.strip() or actions.voice):
             log.info("想主动找 %s（%s），想了想没开口", self._display(person_id), kind)
             self.life.owner.record(now, kind, "", skipped=True)
             return None
@@ -832,64 +649,8 @@ class Companion:
     # ---- 约定与提醒 ----
 
     def remind_text(self, reminder: Reminder, now: datetime) -> tuple[str, Sticker | None]:
-        """到点了：让她用自己的话提醒。这时还没发出去，发成功后再调 promise_sent 记下。
-
-        模型不可用或她没写出来时，退回一句直白的话：提醒比措辞重要。
-        """
-        who = self._display(reminder.person_id)
-        due = reminder.due or now
-        late = now - due
-        lateness = ""
-        flexible = bool(reminder.repeat and reminder.repeat.flexible)
-        if late > (timedelta(hours=12) if flexible else REMINDER_LATE):
-            lateness = (
-                f"这条本该在 {due.astimezone():%m月%d日 %H:%M} 提醒，现在已经迟了，"
-                "先说明一下迟到了。"
-            )
-        history_note = ""
-        if reminder.history:
-            history_note = "（上次说过：" + reminder.history[-1] + "，这次换个自然的说法。）"
-        note = (
-            f"（到时间了。你和{who}之前约好提醒：{reminder.what}。{lateness}{history_note}"
-            "用你自己的语气提醒 ta，一两句话，把要做的事说清楚；"
-            "可以结合你们的关系和你现在的心情，不要说成“提醒您”这样的通知。）"
-        )
-        fallback = f"到时间啦，提醒你：{reminder.what}", None
-        cfg = self.config.stickers
-        emotions = (
-            self.stickers.emotions()
-            if cfg.enabled and len(self.stickers) >= cfg.min_library
-            else []
-        )
-        bundle = self.context.build(
-            person_id=reminder.person_id,
-            body="qq",
-            channel=reminder.channel,
-            query=reminder.what,
-            now=now,
-            sticker_emotions=emotions,
-            reply_mode="reminder",
-            initiative=note,
-        )
-        try:
-            result = self.gateway.chat(bundle.messages, purpose="reminder")
-        except ModelError as e:
-            log.warning("写提醒的话失败，直接提醒：%s", e)
-            return fallback
-        text = self._take_mood(
-            self.skills.strip_markers(result.text), reminder.channel, reminder.person_id, now
-        )
-        text, wanted = split_sticker(text)
-        text, actions = split_actions(text)
-        if actions.voice:  # 提醒与约定统一用文字发出，避免私聊误发语音
-            text = f"{text} {actions.voice}".strip()
-        text = SILENT_MARK.sub("", text).strip()
-        if not text:
-            return fallback
-        sticker = (
-            self._choose_sticker(reminder.channel, wanted, now) if wanted and emotions else None
-        )
-        return text, sticker
+        """到点了：让她用自己的话提醒。这时还没发出去，发成功后再调 promise_sent 记下。"""
+        return self._promise_runner.remind_text(reminder, now)
 
     def reminder_sent(
         self, reminder: Reminder, text: str, sticker: Sticker | None, now: datetime
@@ -903,240 +664,17 @@ class Companion:
 
     def fulfill_promise(self, promise: Promise, now: datetime) -> PromiseOutcome:
         """执行一条到点的约定或提醒：口头提醒走快速通道，行动约定可调用受控技能完成产物。"""
-        if promise.kind != "action":
-            text, sticker = self.remind_text(promise, now)
-            return PromiseOutcome(ok=True, text=text, sticker=sticker, summary=text[:80])
-        return self._fulfill_action_promise(promise, now)
+        return self._promise_runner.fulfill_promise(promise, now)
 
     def _fulfill_action_promise(self, promise: Promise, now: datetime) -> PromiseOutcome:
-        who = self._display(promise.person_id)
-        is_private = promise.channel.startswith("private:")
-        person = self.people.get(promise.person_id)
-        qq_accs = set(person.accounts.get("qq") or []) if person else set()
-        is_owner = bool(qq_accs & set(self.config.qq.owner_accounts))
-        ctx = SkillContext(
-            body="qq",
-            channel=promise.channel,
-            person_id=promise.person_id,
-            private=is_private,
-            owner=is_owner,
-            now=now,
-            query=promise.what,
-        )
-
-        companion_self = self
-        paint_notes: list[str] = []
-        paint_failed = False
-
-        class _SyncPromiseSkills(Skills):
-            def run(
-                self, skill: Skill, marker: str, arg: str, run_ctx: SkillContext
-            ) -> tuple[SkillCall, SkillResult]:
-                nonlocal paint_failed
-                call, res = super().run(skill, marker, arg, run_ctx)
-                if res.later is not None:
-                    painted = res.later()
-                    call.later = None
-                    res.later = None
-                    call.ok = painted.ok
-                    res.ok = painted.ok
-                    if painted.ok:
-                        saved_imgs = companion_self._save_promise_images(painted)
-                        call.images = saved_imgs
-                        res.images = saved_imgs
-                        if painted.note:
-                            paint_notes.append(painted.note)
-                        res.text = (
-                            f"已经画好并处理完毕{painted.note}：{painted.text[:220]}。"
-                            "图片已就绪，不需要再重复调用【画】。"
-                        )
-                    else:
-                        paint_failed = True
-                        res.text = painted.text
-                elif skill.name == "image" and not res.ok:
-                    paint_failed = True
-                return call, res
-
-        action_skills = _SyncPromiseSkills(
-            [s for s in self.skills.all if s.name in PROMISE_SAFE_SKILLS],
-            self.config.skills,
-            self.config.data_dir / "skills.jsonl",
-        )
-        skill_prompt, skill_notes = action_skills.prompt_parts(ctx)
-        history_block = (
-            "过往履约记录（最近几次已经做过的，注意保持连贯、避免重复同一内容）：\n"
-            + "\n".join(f"- {h}" for h in promise.history[-10:])
-            if promise.history
-            else "过往履约记录：（这是第一次履约）"
-        )
-        delivery_hint = (
-            "这个约定设为静默完成：把产物存好后，最后只写一句简短记录说明今天做了什么，不会发消息打扰对方。"
-            if promise.notify == "quiet"
-            else (
-                f"把事情真正做完并保存好后，用你自己的语气自然地告诉{who}一声"
-                "（一两句话，像记着约定主动分享，不要像机器汇报）。"
-            )
-        )
-        note = (
-            f"（到了你和{who}约定的执行时间：{promise.what}\n"
-            f"{history_block}\n"
-            "请先调用需要的技能真正把事情完成（例如：要求每次不重样时先【看目录】或【读文件】核对已有内容；"
-            "画画并存入文件夹用【画：具体画面描述｜存到：文件夹/文件名】；"
-            "需要生成整本 PDF 图册可在存好图后用【做图册：文件夹｜名字】；"
-            f"写文字存档用【写文件：路径】）。\n{delivery_hint}）"
-        )
-        cfg = self.config.stickers
-        emotions = (
-            self.stickers.emotions()
-            if cfg.enabled and len(self.stickers) >= cfg.min_library and promise.notify == "always"
-            else []
-        )
-        bundle = self.context.build(
-            person_id=promise.person_id,
-            body="qq",
-            channel=promise.channel,
-            query=promise.what,
-            now=now,
-            sticker_emotions=emotions,
-            reply_mode="promise_action",
-            extra_sections=[skill_prompt] if skill_prompt else None,
-            dynamic_sections=skill_notes,
-            initiative=note,
-            show_image_refs=action_skills.can_use("看图", ctx),
-        )
-
-        messages = list(bundle.messages)
-        calls: list[SkillCall] = []
-        bridge = (
-            NativeSkills(action_skills, ctx, lambda call, _out: calls.append(call))
-            if self.config.models.subscription.native_tools
-            else None
-        )
-        result: ChatResult | None = None
-        loop_completed = False
-        model_error: ModelError | None = None
-        try:
-            for _ in range(8):
-                result = self.gateway.chat(
-                    messages,
-                    purpose="promise",
-                    tools=bridge.tools if bridge else None,
-                )
-                found = action_skills.find(result.text, ctx)
-                if found is None:
-                    loop_completed = True
-                    break
-                before, skill, marker, arg = found
-                call, outcome = action_skills.run(skill, marker, arg, ctx)
-                calls.append(call)
-                said = before + (f"【{marker}：{arg}】" if arg else f"【{marker}】")
-                messages += [
-                    ChatMessage("assistant", said),
-                    ChatMessage(
-                        "skill",
-                        action_skills.feedback(skill, marker, outcome),
-                        images=tuple(outcome.view),
-                    ),
-                ]
-            if not loop_completed:
-                result = self.gateway.chat(messages, purpose="promise")
-                loop_completed = action_skills.find(result.text, ctx) is None
-        except ModelError as e:
-            model_error = e
-            log.warning("执行约定 %d 失败：%s", promise.id, e)
-
-        images = [p for c in calls for p in c.images]
-        files = [p for c in calls for p in c.files]
-        mutating = {"write_files", "pictures", "image", "export_text"}
-        mutating_ok = (
-            any(c.ok and c.skill in mutating for c in calls)
-            or bool(images)
-            or bool(files)
-        )
-        any_skill_failed = any(not c.ok for c in calls)
-        if model_error is not None and not mutating_ok:
-            return PromiseOutcome(ok=False, defer_minutes=15)
-        if (paint_failed or any_skill_failed or not loop_completed) and not mutating_ok:
-            log.info("约定 %d 尚未产生有效结果或工具失败，推迟重试", promise.id)
-            return PromiseOutcome(ok=False, defer_minutes=20)
-        if result is None and not mutating_ok:
-            return PromiseOutcome(ok=False, defer_minutes=15)
-
-        raw_source = result.text if result is not None else ""
-        raw_text = self._take_mood(
-            action_skills.strip_markers(raw_source), promise.channel, promise.person_id, now
-        )
-        raw_text = IMAGE_REF_NOTE.sub("", raw_text)
-        raw_text, wanted = split_sticker(raw_text)
-        raw_text, actions = split_actions(raw_text)
-        if actions.voice:
-            raw_text = f"{raw_text} {actions.voice}".strip()
-        text = SILENT_MARK.sub("", raw_text).strip()
-        if promise.notify == "always" and not text:
-            text = f"按我们约好的，今天这件事做好啦：{promise.what}"
-
-        step_bits = [f"{c.marker}({c.arg[:30]})" for c in calls if c.ok]
-        summary_parts = [*step_bits, *paint_notes]
-        if text:
-            summary_parts.append(text[:60])
-        summary = "｜".join(summary_parts) or promise.what[:60]
-
-        if promise.notify == "quiet":
-            return PromiseOutcome(ok=True, summary=summary)
-        sticker = (
-            self._choose_sticker(promise.channel, wanted, now) if wanted and emotions else None
-        )
-        return PromiseOutcome(
-            ok=True,
-            text=text,
-            sticker=sticker,
-            images=images,
-            files=files,
-            summary=summary,
-        )
+        return self._promise_runner._fulfill_action_promise(promise, now)
 
     def _save_promise_images(self, result: SkillResult) -> list[Path]:
-        paths: list[Path] = []
-        for image in result.images:
-            try:
-                stored = self.media.save(image.read_bytes())
-            except (OSError, media.MediaError) as e:
-                log.warning("保存履约图片失败：%s", e)
-                continue
-            gif = image.suffix.lower() == ".gif"
-            paths.append(
-                (self.media.original_for(stored.digest) or stored.path) if gif else stored.path
-            )
-        return paths
+        return self._promise_runner._save_promise_images(result)
 
     def promise_sent(self, promise: Promise, outcome: PromiseOutcome, now: datetime) -> None:
         """约定已履行（并发出通知或静默落盘）：记录事件、生活轨迹并推进到下一周期。"""
-        if promise.notify == "always" and outcome.text:
-            self.ingest.record_self(
-                body="qq",
-                channel=promise.channel,
-                content=outcome.text,
-                ts=now,
-                meta={"reminder": promise.id, "promise_kind": promise.kind},
-            )
-        if outcome.sticker is not None:
-            self._record_sticker("qq", promise.channel, outcome.sticker, now)
-        if outcome.images:
-            self._record_sent_images("qq", promise.channel, outcome.images, now)
-        if outcome.files:
-            self._record_files("qq", promise.channel, outcome.files, now)
-        if promise.kind == "action":
-            self.life.days.append(
-                now,
-                "activities",
-                {
-                    "ts": now.isoformat(),
-                    "kind": "promise",
-                    "title": f"履约：{promise.what[:30]}",
-                    "summary": outcome.summary[:80],
-                },
-            )
-        self.reminders.finish(promise.id, now, summary=outcome.summary)
+        self._promise_runner.promise_sent(promise, outcome, now)
 
     # ---- 额度充足时的自主活动 ----
 
@@ -1233,43 +771,16 @@ class Companion:
         """做自主活动用的独立订阅进程（能联网搜索、能画图）；没有订阅就没有自主活动，支持主备互备。"""
         if self.gateway.subscription is None and self.gateway.backup_subscription is None:
             return None
-        sub = self.config.models.subscription
         timeout = self.config.life.activities.timeout_seconds
 
         def make() -> LifeBackend:
-            active = self.gateway.active_subscription()
-            if active is not None and active is self.gateway.backup_subscription:
-                chosen = sub.backup_provider
-            elif active is not None:
-                chosen = sub.provider
-            elif self.gateway.subscription is None and sub.backup_provider != "none":
-                chosen = sub.backup_provider
-            else:
-                chosen = sub.provider
-            if chosen == "agy":
-                return AgyBackend.from_agy(
-                    sub.agy_command,
-                    self.config.data_dir / "agy-life",
-                    app_data_dir=f"{sub.agy_app_data_dir}-life",
-                    model=sub.agy_model,
-                    effort="low",
-                    timeout=timeout,
-                    name="life",
-                    instructions=AGY_LIFE_INSTRUCTIONS.format(name=self.name),
-                    settings_profile="life",
-                    persistent_chats=False,
-                    enable_native_tools=False,
-                )
-            return CodexAppServerBackend.from_codex(
-                sub.codex_command,
-                self.config.data_dir / "codex-life",
-                codex_home=sub.codex_home,
-                overrides=talk_only_overrides(image=True, web=True),
-                model=sub.model,
-                effort="low",
+            chosen = active_subscription_provider(self.config, self.gateway)
+            return build_life_backend(
+                self.config,
+                chosen,
+                persona_name=self.name,
+                instructions=LIFE_INSTRUCTIONS,
                 timeout=timeout,
-                name="life",
-                instructions=LIFE_INSTRUCTIONS.format(name=self.name),
             )
 
         return make

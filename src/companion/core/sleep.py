@@ -20,6 +20,12 @@ import numpy as np
 
 from companion.fs import atomic_write_text
 from companion.life import day_key, day_start
+from companion.markdown_utils import (
+    parse_markdown_sections as parse_markdown_sections,
+)
+from companion.markdown_utils import (
+    render_markdown_sections,
+)
 from companion.memory import forgetting
 from companion.memory.index import Episode, Fact
 from companion.memory.layout import commit_memory, render_template
@@ -179,22 +185,6 @@ def clamp_familiarity(current: str, proposed: str, ceiling: str) -> str:
     if stepped > cur:
         stepped = min(stepped, max(cur, ceil))
     return FAMILIARITY_LEVELS[stepped]
-
-
-def parse_markdown_sections(text: str) -> dict[str, list[str]]:
-    """提取 Markdown 二级标题下的列表条目（不含前导 '- '）。"""
-    sections: dict[str, list[str]] = {}
-    current: str | None = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("## "):
-            current = line[3:].strip()
-            sections.setdefault(current, [])
-        elif current is not None and line.startswith("- "):
-            item = line[2:].strip()
-            if item:
-                sections[current].append(item)
-    return sections
 
 
 @dataclass
@@ -928,11 +918,7 @@ def _strip_sources(text: str) -> str:
 
 
 def _render_sections(sections: dict[str, list[str]]) -> str:
-    parts = []
-    for name, lines in sections.items():
-        body = "\n".join(f"- {line}" for line in lines)
-        parts.append(f"## {name}\n\n{body}" if body else f"## {name}")
-    return "\n\n".join(parts)
+    return render_markdown_sections(sections)
 
 
 def _summary(report: SleepReport, now: datetime, *, prefix: str = "睡眠") -> str:

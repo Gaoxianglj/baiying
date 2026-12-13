@@ -21,7 +21,6 @@ class RunControl:
     stopped: Event
     pending: Callable[[], list[dict[str, Any]]] = lambda: []
     receipt: Callable[[str, bool, str], None] = lambda *_: None
-    compact: Callable[[], bool] = lambda: False
     deadline: float | None = None
 
 

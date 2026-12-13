@@ -43,6 +43,7 @@ from companion.life.reading import (
     refresh_favorite_authors,
     render_reading_guidance,
 )
+from companion.markdown_utils import extract_section
 from companion.memory.events import EventLog
 from companion.memory.index import Episode, MemoryIndex
 from companion.memory.layout import MemoryLayout, commit_memory
@@ -437,16 +438,7 @@ def _visible(ep: Episode, person_id: str, channel: str) -> bool:
 
 def _seed_section(seed: str, keyword: str) -> str:
     """种子里标题含 keyword 的那一节（没有就返回空）。"""
-    lines = seed.splitlines()
-    for i, line in enumerate(lines):
-        if line.startswith("## ") and keyword in line:
-            body = []
-            for x in lines[i + 1 :]:
-                if x.startswith("## "):
-                    break
-                body.append(x)
-            return "\n".join(body).strip()
-    return ""
+    return extract_section(seed, keyword)
 
 
 def _clip(text: object, limit: int) -> str:

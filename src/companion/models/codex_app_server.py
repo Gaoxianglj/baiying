@@ -17,122 +17,51 @@ import hashlib
 import json
 import logging
 import os
-import queue
 import shutil
-import subprocess
-import threading
 import time
 import tomllib
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from companion import __version__
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
+from companion.models.protocol import (
+    IMAGE_INSTRUCTIONS,
+    INSTRUCTIONS,
+    RateLimits,
+    RateWindow,
+    parse_rate_limits,
+    render_prompt,
+)
 from companion.models.runtime import Observer, RunControl, ToolSet
 from companion.models.sessions import ChatSessions
+from companion.models.stdio_rpc import StdioJsonRpcProcess
 
 log = logging.getLogger(__name__)
 
-INSTRUCTIONS = """你是一个对话代理，不是编程助手。
-每条输入里都会给出角色设定、相关记忆和最近的对话记录。
-严格以设定中的角色身份，只输出这个角色接下来要说的话：不要解释，不要加引号或说话人前缀。
-设定里明确允许的末尾动作标记（如【表情：情绪词】【回应：表情符号】【心情：词｜原因】【戳一戳】【不回复】）除外，
-需要时可正常附在回复末尾（程序会自动解析并从正文中移除，不会以文字发给对方）。
-即使对方询问编程、运维命令或分步教程，也不要切换成技术助手模式，不要在日常聊天里输出代码块或长篇分步清单，始终按设定中角色的知识边界与聊天口吻简短回应。
-不要执行命令，不要读写文件。如果输入要求输出 JSON，就只输出符合要求的 JSON。
-"""
-
-IMAGE_INSTRUCTIONS = """你是一个画师。用你的生图工具，按要求画一张图（只画一张）。
-如果附了图片，那是参考图：按要求参考它的角色、风格或构图。
-不要执行命令，不要读写文件。画完只回复“好了”。如果不能画，简短说明原因。
-"""
-
 _USAGE_LIMIT_HINTS = ("usage limit", "rate limit", "quota", "limit reached", "额度")
 
-
-@dataclass(frozen=True)
-class RateWindow:
-    used_percent: float
-    window_minutes: int | None
-    resets_at: datetime | None
-
-
-@dataclass(frozen=True)
-class RateLimits:
-    windows: tuple[RateWindow, ...]
-
-    def max_used_percent(self) -> float:
-        return max((w.used_percent for w in self.windows), default=0.0)
-
-    def reset_time(self, threshold: float) -> datetime | None:
-        """达到阈值的窗口里最晚的重置时间。"""
-        times = [w.resets_at for w in self.windows if w.used_percent >= threshold and w.resets_at]
-        return max(times, default=None)
+__all__ = [
+    "CodexAppServerBackend",
+    "IMAGE_INSTRUCTIONS",
+    "INSTRUCTIONS",
+    "RateLimits",
+    "RateWindow",
+    "lockdown_overrides",
+    "parse_rate_limits",
+    "render_prompt",
+    "stuck_mcp_servers",
+    "talk_only_overrides",
+]
 
 
-def parse_rate_limits(payload: dict[str, Any]) -> RateLimits:
-    """兼容 `rateLimits` 单桶视图与 `rateLimitsByLimitId` 多桶视图。"""
-    buckets: list[dict[str, Any]] = []
-    if isinstance(payload.get("rateLimits"), dict):
-        buckets.append(payload["rateLimits"])
-    by_id = payload.get("rateLimitsByLimitId")
-    if isinstance(by_id, dict):
-        buckets.extend(b for b in by_id.values() if isinstance(b, dict))
-    windows = []
-    for bucket in buckets:
-        for name in ("primary", "secondary"):
-            w = bucket.get(name)
-            if not isinstance(w, dict) or w.get("usedPercent") is None:
-                continue
-            resets = w.get("resetsAt")
-            windows.append(
-                RateWindow(
-                    used_percent=float(w["usedPercent"]),
-                    window_minutes=w.get("windowDurationMins"),
-                    resets_at=datetime.fromtimestamp(resets, UTC) if resets else None,
-                )
-            )
-    return RateLimits(tuple(windows))
-
-
-def render_prompt(messages: list[ChatMessage], json_schema: dict[str, Any] | None) -> str:
-    """把聊天消息压成一段输入文本；相邻的 system 段合并进同一个 <设定> 块。"""
-    parts: list[str] = []
-    sys_buf: list[str] = []
-
-    def flush_system() -> None:
-        if sys_buf:
-            parts.append("<设定>\n" + "\n\n".join(sys_buf) + "\n</设定>")
-            sys_buf.clear()
-
-    for m in messages:
-        if m.role == "system":
-            if m.content.strip():
-                sys_buf.append(m.content.strip())
-            continue
-        flush_system()
-        if m.role == "assistant":
-            parts.append(f"<你之前说>\n{m.content}\n</你之前说>")
-        elif m.role == "skill":
-            parts.append(f"<技能结果>\n{m.content}\n</技能结果>")
-        else:
-            parts.append(f"<对方说>\n{m.content}\n</对方说>")
-    flush_system()
-    if json_schema is not None:
-        parts.append(
-            "只输出符合以下 JSON Schema 的 JSON：\n" + json.dumps(json_schema, ensure_ascii=False)
-        )
-    else:
-        parts.append("请只输出你接下来要说的话。")
-    return "\n\n".join(parts)
-
-
-class CodexAppServerBackend:
+class CodexAppServerBackend(StdioJsonRpcProcess):
     supports_runtime_hooks = True
     supports_rate_limits = True
+    _rpc_label = "codex app-server"
+    _capture_stderr = False
+    _include_jsonrpc_version = False
 
     def __init__(
         self,
@@ -149,36 +78,23 @@ class CodexAppServerBackend:
         persistent_chats: bool = True,
         recover_pending: bool = False,
     ) -> None:
+        self._init_rpc(command=command, workdir=workdir, timeout=timeout, env=env)
         self.name = name
         self.instructions = instructions  # 每个线程的基础指令（替换内置的编程助手指令）
-        self._env = env
         self.model = model
         self.effort = effort
-        self.timeout = timeout
-        self._command = command
-        self._workdir = workdir
-        self._proc: subprocess.Popen[str] | None = None
-        self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
-        self._next_id = 0
-        self._reader: threading.Thread | None = None
-        self._lock = threading.Lock()  # 同一时刻只跑一轮
         self.last_rate_limits: RateLimits | None = None
         self.sessions = sessions
         self.persistent_chats = persistent_chats
         self.recover_pending = recover_pending
         self._loaded: set[str] = set()
         self._tools: ToolSet | None = None
-        self._observer: Observer | None = None
         self._active_thread: str | None = None
         self._active_turn: str | None = None
         self.native_tools_supported = True
         self._experimental_api = True
-        self._control: RunControl | None = None
         self._control_requests: dict[int, str] = {}
-        self._control_sent: set[str] = set()
         self._control_counter = -1000
-        self._interrupt_sent = False
-        self._send_lock = threading.Lock()
 
     @classmethod
     def from_codex(
@@ -216,25 +132,7 @@ class CodexAppServerBackend:
         if self._proc is not None and self._proc.poll() is None:
             return
         self._loaded.clear()
-        try:
-            self._proc = subprocess.Popen(
-                self._command,
-                cwd=self._workdir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=self._env,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except OSError as e:
-            raise ModelError(f"无法启动 codex app-server：{e}", retryable=True) from e
-        self._inbox = queue.Queue()
-        self._reader = threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True)
-        self._reader.start()
+        self._spawn_process()
         init = {"clientInfo": {"name": "companion", "title": "白璎", "version": __version__}}
         if self._experimental_api:
             init["capabilities"] = {"experimentalApi": True}
@@ -255,17 +153,7 @@ class CodexAppServerBackend:
     def close(self) -> None:
         self._loaded.clear()
         self._active_thread, self._active_turn, self._control = None, None, None
-        proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        try:
-            proc.stdin.close()  # type: ignore[union-attr]
-            proc.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            proc.kill()
-            proc.wait()
-        if self._reader is not None:
-            self._reader.join(timeout=5)  # 读到 EOF 后由读线程关闭 stdout
+        self._close_process()
 
     # ---- 对外接口 ----
 
@@ -491,33 +379,23 @@ class CodexAppServerBackend:
 
     # ---- JSON-RPC ----
 
-    def _send(self, message: dict[str, Any]) -> None:
-        try:
-            with self._send_lock:
-                proc = self._proc
-                if proc is None or proc.stdin is None:
-                    raise ModelError("codex app-server 进程未启动", retryable=True)
-                proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-        except (OSError, ValueError) as e:
-            raise ModelError(f"codex app-server 已退出：{e}", retryable=True) from e
+    def _is_retryable_error(self, text: str) -> bool:
+        return _is_limit(text)
 
-    def _request(
-        self, method: str, params: dict[str, Any], *, timeout: float | None = None
-    ) -> dict[str, Any]:
-        self._next_id += 1
-        request_id = self._next_id
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        self._send({"id": request_id, "method": method, "params": params})
-        while True:
-            msg = self._receive(deadline=deadline)
-            if msg.get("id") == request_id and "method" not in msg:
-                if "error" in msg:
-                    err = msg["error"]
-                    text = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                    raise ModelError(f"{method} 失败：{text}", retryable=_is_limit(text))
-                return msg.get("result") or {}
-            self._handle_side_message(msg)
+    def _consume_control_message(self, msg: dict[str, Any]) -> bool:
+        rid = msg.get("id")
+        if rid in self._control_requests and "method" not in msg:
+            item_id = self._control_requests.pop(rid)
+            if self._control:
+                self._control.receipt(
+                    item_id,
+                    "error" not in msg,
+                    "运行中的原任务已接收"
+                    if "error" not in msg
+                    else "本轮未接收，将在下一步或恢复时重投",
+                )
+            return True
+        return False
 
     def _collect_turn(
         self, thread_id: str, *, allow_empty: bool = False, turn_id: str | None = None
@@ -606,10 +484,6 @@ class CodexAppServerBackend:
                 {"id": msg["id"], "error": {"code": -32601, "message": "本客户端不支持该请求"}}
             )
 
-    def _observe(self, method: str, params: dict[str, Any]) -> None:
-        if self._observer is not None:
-            self._observer(method, params)
-
     def interrupt_current(self) -> None:
         thread, turn = self._active_thread, self._active_turn
         if thread and turn and not self._interrupt_sent:
@@ -655,55 +529,6 @@ class CodexAppServerBackend:
             finally:
                 self._observer = None
             return True
-
-    def _receive(self, *, deadline: float | None = None) -> dict[str, Any]:
-        limit = time.monotonic() + self.timeout if deadline is None else deadline
-        try:
-            while True:
-                self._pump_control()
-                remaining = limit - time.monotonic()
-                if remaining <= 0:
-                    raise queue.Empty
-                try:
-                    msg = self._inbox.get(timeout=min(1.0, remaining))
-                except queue.Empty:
-                    continue
-                rid = msg.get("id") if isinstance(msg, dict) else None
-                if rid in self._control_requests and isinstance(msg, dict) and "method" not in msg:
-                    item_id = self._control_requests.pop(rid)
-                    if self._control:
-                        self._control.receipt(item_id, "error" not in msg,
-                                              "运行中的原任务已接收" if "error" not in msg
-                                              else "本轮未接收，将在下一步或恢复时重投")
-                    continue
-                break
-        except queue.Empty as e:
-            self.close()
-            raise ModelError(
-                f"codex app-server {self.timeout:.0f} 秒没有响应", retryable=True
-            ) from e
-        if msg is None:
-            self._proc = None
-            raise ModelError("codex app-server 意外退出", retryable=True)
-        return msg
-
-    def _read_loop(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
-        inbox = self._inbox
-        try:
-            with proc.stdout:
-                for line in proc.stdout:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        inbox.put(json.loads(line))
-                    except json.JSONDecodeError:
-                        log.debug("忽略非 JSON 输出：%s", line[:200])
-        except Exception:
-            log.debug("codex stdout 读取线程异常结束", exc_info=True)
-        finally:
-            inbox.put(None)
 
 
 # 关掉的功能：电脑操控、浏览器、插件（含其 MCP 服务器）、应用连接器、多代理

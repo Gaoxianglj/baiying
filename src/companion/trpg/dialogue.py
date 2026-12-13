@@ -9,6 +9,7 @@ import re
 from companion.models.openai_compat import ChatMessage
 from companion.skills.base import SkillError
 from companion.trpg import rules
+from companion.trpg.helpers import COC_SKILL_ALIASES, parse_json_object
 from companion.trpg.host_rules import actions_for, choose_action, trial_fingerprint
 from companion.trpg.store import dump
 
@@ -70,15 +71,7 @@ def check_plan(state, actor, plan):
         raise SkillError("请明确本次普通检定的目标")
     minutes = rules.integer(plan.get("minutes", 0), 0, 5, "失败耗时")
     # 属性别名不能用来刷新失败检定。
-    aliases = {
-        "力量": "STR",
-        "体质": "CON",
-        "敏捷": "DEX",
-        "智力": "INT",
-        "意志": "POW",
-        "教育": "EDU",
-    }
-    canonical = aliases.get(skill, skill)
+    canonical = COC_SKILL_ALIASES.get(skill, skill)
     template = "ruling:" + hashlib.sha256((state["scene"] + canonical).encode()).hexdigest()[:24]
     previous = state.get("attempts", {}).get(actor, {}).get(template, {})
     if previous.get("passed") is False and previous.get("fingerprint") == trial_fingerprint(state):
@@ -89,7 +82,7 @@ def check_plan(state, actor, plan):
     for action in scene.get("actions", []):
         old = attempts.get(action["id"], {})
         names = [
-            aliases.get(name, name)
+            COC_SKILL_ALIASES.get(name, name)
             for name in [action.get("skill"), *(action.get("allowed_skills") or [])]
         ]
         if (
@@ -190,11 +183,7 @@ class Dialogue:
             if raw.startswith("（"):
                 return {"type": "notice", "text": raw}
             try:
-                proposal = json.loads(
-                    raw.strip().removeprefix("```json").removesuffix("```").strip()
-                )
-                if not isinstance(proposal, dict):
-                    raise SkillError("请返回一个主持决定对象")
+                proposal = parse_json_object(raw)
                 kind = proposal.get("kind")
                 if kind == "reply" and set(proposal) == {"kind", "text"}:
                     text = proposal["text"]

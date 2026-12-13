@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -14,10 +15,15 @@ from companion.memory.people import SELF_ID, PeopleRegistry
 
 
 class Ingest:
-    def __init__(self, layout: MemoryLayout) -> None:
+    def __init__(
+        self,
+        layout: MemoryLayout,
+        *,
+        event_filter: Callable[[Event], bool] | None = None,
+    ) -> None:
         load_manifest(layout)  # 不是记忆文件夹就别往里写
         self.layout = layout
-        self.log = EventLog(layout.events_dir)
+        self.log = EventLog(layout.events_dir, event_filter=event_filter)
         self.people = PeopleRegistry(layout)
 
     def record(

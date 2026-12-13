@@ -25,8 +25,8 @@ from typing import Any, Protocol
 
 from companion.config import ActivityConfig
 from companion.life.appearance import AppearanceStore
-from companion.models.codex_app_server import RateLimits, RateWindow
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
+from companion.models.protocol import RateLimits, RateWindow
 
 log = logging.getLogger(__name__)
 

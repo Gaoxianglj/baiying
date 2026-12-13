@@ -12,9 +12,15 @@ from companion.life.appearance import AppearanceStore
 from companion.media import MediaStore
 from companion.memory.events import EventLog
 from companion.memory.people import PeopleRegistry
-from companion.models.agy_backend import AGY_IMAGE_INSTRUCTIONS, AgyBackend
-from companion.models.codex_app_server import CodexAppServerBackend, talk_only_overrides
-from companion.models.factory import build_gateway
+from companion.models.agy_backend import AgyBackend as AgyBackend
+from companion.models.codex_app_server import (
+    CodexAppServerBackend as CodexAppServerBackend,
+)
+from companion.models.factory import (
+    active_subscription_provider,
+    build_gateway,
+    build_image_backend,
+)
 from companion.models.gateway import ModelGateway
 from companion.models.openai_compat import ChatMessage, ModelError
 from companion.skills.access import FileAccess
@@ -91,41 +97,12 @@ def build_skills(
     img_cfg = config.skills.image
 
     def _make_painter(provider: str) -> ImagePainter:
-        if provider == "agy":
-            return AgyBackend.from_agy(
-                sub.agy_command,
-                config.data_dir / "agy-image",
-                app_data_dir=f"{sub.agy_app_data_dir}-image",
-                model=sub.agy_model,
-                effort="low",
-                timeout=img_cfg.timeout_seconds,
-                instructions=AGY_IMAGE_INSTRUCTIONS,
-                settings_profile="image",
-                persistent_chats=False,
-                enable_native_tools=False,
-            )
-        return CodexAppServerBackend.from_codex(
-            sub.codex_command,
-            config.data_dir / "codex-image",
-            codex_home=sub.codex_home,
-            overrides=talk_only_overrides(image=True),
-            model=sub.model,
-            effort="low",
-            timeout=img_cfg.timeout_seconds,
-        )
+        return build_image_backend(config, provider, timeout=img_cfg.timeout_seconds)
 
     def _image_providers() -> list[str]:
         out: list[str] = []
         if img_cfg.provider == "auto":
-            active = gateway.active_subscription()
-            if active is not None and active is gateway.backup_subscription:
-                primary = sub.backup_provider
-            elif active is not None:
-                primary = sub.provider
-            elif gateway.subscription is None and sub.backup_provider != "none":
-                primary = sub.backup_provider
-            else:
-                primary = sub.provider
+            primary = active_subscription_provider(config, gateway)
             if primary != "none":
                 out.append(primary)
             for extra in (sub.provider, sub.backup_provider, img_cfg.backup_provider):
