@@ -407,7 +407,7 @@ class QQBot:
     # ---- 主动找主人、自主活动 ----
 
     async def _life_loop(self, every: float = 60.0) -> None:
-        """每分钟看一次：该不该跟主人说早安 / 晚安；额度充足时要不要自己找点事做。"""
+        """每分钟分别检查主动私聊和自主活动。"""
         while True:
             await asyncio.sleep(every)
             try:
@@ -422,14 +422,10 @@ class QQBot:
         now = self.now()
         owner = await self._owner()
         if owner is not None and self._can_send():
-            kind = await self._call(self.c.life.owner.greeting_due, owner[1], owner[0].channel, now)
-            if kind is not None:
-                reply = await self._call(
-                    self.c.greet, person_id=owner[1], body="qq", channel=owner[0].channel,
-                    kind=kind, now=now,
-                )  # fmt: skip
-                if reply is not None:
-                    await self._send_proactive(owner[0], reply, [])
+            reply, images = await self._call(self.c.owner_chat, owner[1], owner[0].channel, now)
+            if reply is not None:
+                await self._send_proactive(owner[0], reply, images)
+                return
         if self._activity is not None and not self._activity.done():
             return  # 上一件还没做完
         prep = await self._call(
@@ -437,24 +433,25 @@ class QQBot:
             now,
             owner_id=owner[1] if owner else None,
             owner_channel=owner[0].channel if owner else None,
+            scheduled=True,
         )
         if prep is not None:
-            self._activity = asyncio.create_task(self._do_activity(prep, owner))
+            target = owner if prep.owner_name else None
+            self._activity = asyncio.create_task(self._do_activity(prep, target))
             self._jobs.add(self._activity)
             self._activity.add_done_callback(self._jobs.discard)
 
     async def _do_activity(self, prep: ActivityPrep, owner: tuple[Source, str] | None) -> None:
         # 做事（几十秒到几分钟）放在别的线程，不占用记忆核心的工作线程，聊天照常
         result = await asyncio.to_thread(self.c.activities.perform, prep)
-        reply, images = await self._call(
+        await self._call(
             self.c.finish_activity,
             result,
             self.now(),
             owner_id=owner[1] if owner else None,
             owner_channel=owner[0].channel if owner else None,
+            defer_share=True,
         )
-        if reply is not None and owner is not None:
-            await self._send_proactive(owner[0], reply, images)
 
     async def _owner(self) -> tuple[Source, str] | None:
         """主人的私聊（第一个主人 QQ 号）和 ta 的人物 id；没配置主人就是 None。"""

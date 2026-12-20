@@ -209,9 +209,14 @@ def test_api_today(app):
 
 
 def test_life_settings_validate(root):
-    settings.save(root, {"life.owner_chat.morning": "7:45", "life.activities.budget_percent": 10})
+    settings.save(root, {
+        "life.owner_chat.morning": "7:45",
+        "life.owner_chat.self_share_percent": 25,
+        "life.activities.budget_percent": 10,
+    })
     config = load_config(root)
     assert config.life.owner_chat.morning == "07:45"
+    assert config.life.owner_chat.self_share_percent == 25
     assert config.life.activities.budget_percent == 10
     with pytest.raises(settings.SettingsError):
         settings.save(root, {"life.owner_chat.night": "半夜"})

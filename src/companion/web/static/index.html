@@ -551,7 +551,7 @@ pages.overview = async (refresh = false) => {
 const SLOT_NAMES = ["凌晨", "早上", "上午", "中午", "下午", "傍晚", "晚上", "深夜"];
 const ACTIVITY_ICON = { explore: "🔎", write: "✍️", draw: "🎨", chat_owner: "💬", promise: "🤝" };
 const PROMISE_TAG = { remind: ["提醒", "grey"], action: ["行动约定", ""], ongoing: ["持续遵守", "green"] };
-const PROACTIVE_NAME = { morning: "早安", night: "晚安", share: "分享", chat_owner: "找主人聊天" };
+const PROACTIVE_NAME = { morning: "早安", night: "晚安", check_in: "问候近况", share: "分享", chat_owner: "找主人聊天" };
 pages.today = async () => {
   const d = await api("today");
   const p = d.plan;

@@ -80,11 +80,23 @@ log = logging.getLogger(__name__)
 
 _CURSOR = "extract_cursor:"
 _GREETINGS = {
-    "morning": "（现在是早上，你想主动跟{who}说声早安。可以顺口提一句今天打算做什么；"
-    "一两句话，别连着问问题。）",
-    "night": "（夜深了，你想主动跟{who}道声晚安。可以提一句今天真实发生的事或你自己做的事；"
-    "一两句话。）",
+    "morning": "早上，想跟{who}说声早安。",
+    "night": "夜深了，想跟{who}道声晚安，别催着对方回复。",
+    "check_in": "这会儿想找{who}聊两句。",
+    "share": "想跟{who}分享一点自己的近况。",
 }
+_CHECK_IN = (
+    "这次想听听对方的近况。看看私聊的时间和上下文，优先接对方亲口提过、现在适合问的事。"
+    "比如早上说今天有件事，到了晚上可以随口问问进展，不预设结果。"
+    "已经问过、已说完、取消了或不想聊的事就放下。没有合适的线索就轻松问候，"
+    "或好奇对方这会儿在忙什么。别编前情，别把自己或别人的事安给对方。"
+    "别总用同一句开场，最多问一个问题，不查岗、不催办，也不用先讲自己的事。"
+    "对方说过不想被打扰就只输出【不回复】。"
+)
+_SELF_SHARE = (
+    "从今天真实的安排、心情或做过的事里挑一个小细节，随口讲给对方听。"
+    "不重复分享，不编造经历，没有合适的话就只输出【不回复】。"
+)
 
 
 def _said(text: str, actions: Actions) -> str:
@@ -142,10 +154,19 @@ def _share_note(result: ActivityResult, who: str, with_image: bool) -> str:
     else:
         detail = f"你查到的：{result.text}"
     return (
-        f"（你刚才自己{result.title}。{detail}\n"
+        f"（你今天自己{result.title}。{detail}\n"
         f"你想随口跟{who}分享一下：用你的语气，像顺口一提，不要像汇报；"
         "不值得打扰就只输出【不回复】。）"
     )
+
+
+@dataclass
+class _PendingShare:
+    day: str
+    channel: str
+    result: ActivityResult
+    paths: list[Path]
+    digests: list[str]
 
 
 @dataclass
@@ -205,6 +226,7 @@ class Companion:
         self.activities = ActivityRunner(
             self._life_backend_factory(), appearance=self.appearance
         )
+        self._pending_share: _PendingShare | None = None
         self.retriever = HybridRetriever(
             self.index,
             self.embedder,
@@ -591,10 +613,40 @@ class Companion:
     def greet(
         self, *, person_id: str, body: str, channel: str, kind: str, now: datetime | None = None
     ) -> Reply | None:
-        """早安（morning）或晚安（night）。"""
-        note = _GREETINGS[kind].format(who=self._display(person_id))
+        """早晚安也可以关心对方，或顺带说说自己的事。"""
+        now = now or datetime.now(UTC)
+        share = kind == "share" or (
+            kind in ("morning", "night") and self.life.owner.share_self(channel, now, kind)
+        )
+        note = _GREETINGS[kind].format(who=self._display(person_id)) + (
+            _SELF_SHARE if share else _CHECK_IN
+        )
         return self.initiate(
             person_id=person_id, body=body, channel=channel, kind=kind, note=note, now=now
+        )
+
+    def owner_chat(
+        self, person_id: str, channel: str, now: datetime
+    ) -> tuple[Reply | None, list[Path]]:
+        """一次只开一个话头。活动完成不触发发送，等随机抽中分享时再拿出来。"""
+        policy = self.life.owner
+        kind = policy.greeting_due(person_id, channel, now) or policy.chat_due(
+            person_id, channel, now
+        )
+        if not kind:
+            return None, []
+        if kind == "share" and self._has_share(channel, now):
+            pending, self._pending_share = self._pending_share, None
+            assert pending is not None
+            return self._share_activity(pending, person_id, "qq", now)
+        return self.greet(
+            person_id=person_id, body="qq", channel=channel, kind=kind, now=now
+        ), []
+
+    def _has_share(self, channel: str, now: datetime) -> bool:
+        pending = self._pending_share
+        return bool(
+            pending and pending.channel == channel and pending.day == self.life.days.key(now)
         )
 
     def initiate(
@@ -691,12 +743,21 @@ class Companion:
         *,
         owner_id: str | None = None,
         owner_channel: str | None = None,
+        scheduled: bool = False,
     ) -> ActivityPrep | None:
         """该不该现在做点自己的事；该做就返回挑事情的材料（交给 activities.perform 在后台做）。"""
         if not self.activities.available:
             return None
         now = now or datetime.now(UTC)
         owner_ok = False
+        if scheduled and owner_channel:
+            policy = self.life.owner
+            if self._has_share(owner_channel, now) or not any(
+                t > now and policy.share_self(owner_channel, t, "chat")
+                for t in policy.chat_times(owner_channel, now)
+            ):
+                # 已有素材或今天没有分享机会。允许独处时仍能做自己的事。
+                owner_channel = None
         if owner_id and owner_channel:
             owner_ok = self.life.owner.can_share(owner_id, owner_channel, now)[0]
         return self.life.prepare_activity(
@@ -711,6 +772,7 @@ class Companion:
         owner_id: str | None = None,
         owner_channel: str | None = None,
         body: str = "qq",
+        defer_share: bool = False,
     ) -> tuple[Reply | None, list[Path]]:
         """记下做完的事（生活记录、记忆、心情）；值得分享且不打扰时，主动告诉主人。
         返回（要发给主人的话，要一起发的图片）。"""
@@ -744,6 +806,17 @@ class Companion:
             self.life.note_mood(*result.mood, channel=LIFE_CHANNEL, person_id=None, now=now)
         if not (result.share and owner_id and owner_channel):
             return None, []
+        pending = _PendingShare(self.life.days.key(now), owner_channel, result, paths, digests)
+        if defer_share:
+            self._pending_share = pending
+            return None, []
+        return self._share_activity(pending, owner_id, body, now)
+
+    def _share_activity(
+        self, pending: _PendingShare, owner_id: str, body: str, now: datetime
+    ) -> tuple[Reply | None, list[Path]]:
+        result, owner_channel = pending.result, pending.channel
+        paths, digests = pending.paths, pending.digests
         ok, why = self.life.owner.can_share(owner_id, owner_channel, now)
         if not ok:
             log.info("想跟主人分享“%s”，但先不打扰：%s", result.title, why)

@@ -248,15 +248,16 @@ class DayConfig(_Section):
 
 
 class OwnerChatConfig(_Section):
-    """主动找主人：只在主人私聊里主动开口（早晚安、分享自己做的事）；群聊从不主动。"""
+    """只在主人私聊里主动开口，随机聊近况、接续话题或分享自己的事。"""
 
     enabled: bool = True
     greetings: bool = True  # 早安、晚安
     morning: str = "08:30"  # 本地时间；每天前后随机 jitter_minutes 分钟
     night: str = "23:30"
-    jitter_minutes: float = 20.0
-    max_per_day: int = 4  # 每天最多主动分享几次（不含早晚安，早晚安按设定时间固定发送）
-    min_gap_minutes: float = 120.0  # 两次主动分享之间至少隔多久
+    jitter_minutes: float = 30.0
+    self_share_percent: int = Field(default=30, ge=0, le=100)
+    max_per_day: int = 4  # 每天最多主动聊几次（不含早晚安）
+    min_gap_minutes: float = 120.0  # 两次主动聊天之间至少隔多久
     quiet_start: str = "00:30"  # 这段时间不主动分享（早晚安除外）
     quiet_end: str = "08:00"
     skip_if_chatted_minutes: float = 60.0  # 刚聊过就不主动找

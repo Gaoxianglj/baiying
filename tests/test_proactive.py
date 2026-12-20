@@ -4,6 +4,7 @@ import asyncio
 import json
 import random
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 import pytest
 
@@ -131,9 +132,9 @@ def test_greeting_time_is_jittered_but_stable(c):
     policy = c.life.owner
     a = policy.greeting_time(NOW, "morning", "08:30")
     assert a == policy.greeting_time(NOW + timedelta(hours=1), "morning", "08:30")
-    assert abs(a - local(2026, 10, 27, 8, 30)) <= timedelta(minutes=20)
+    assert abs(a - local(2026, 10, 27, 8, 30)) <= timedelta(minutes=policy.cfg.jitter_minutes)
     late = policy.greeting_time(NOW, "night", "00:30")  # 过了午夜的晚安仍属于这一天
-    assert abs(late - local(2026, 10, 28, 0, 30)) <= timedelta(minutes=20)
+    assert abs(late - local(2026, 10, 28, 0, 30)) <= timedelta(minutes=policy.cfg.jitter_minutes)
 
 
 def test_quiet_hours_wrap_midnight():
@@ -334,9 +335,15 @@ def test_bot_greets_and_shares_with_owner_only(c):
     c.config.life.activities.draw = False
     c.config.life.activities.write = False
     c.config.life.activities.chat_owner = False
+    c.config.life.owner_chat.self_share_percent = 100
     clock["now"] = NOW
     c.brain.reply = "我刚查到雪花为什么是六角形，好神奇"
     asyncio.run(_tick(bot))
+    assert len(bot.client.sent) == 1  # 活动做好后等下一次随机分享机会
+    assert c.life.days.entries(NOW, "activities")[-1]["kind"] == "explore"
+    clock["now"] = next(t for t in c.life.owner.chat_times(CHANNEL, NOW) if t > NOW)
+    asyncio.run(_tick(bot))
+    assert "水分子" in c.sub.requests[-1][-1].content
     actions = [a for a, _ in bot.client.sent]
     assert actions == ["send_private_msg", "send_private_msg"]  # 只发给主人，不发群
     bot.close()
@@ -351,3 +358,109 @@ def test_owner_chat_config_validates_clock():
     with pytest.raises(ValueError):
         OwnerChatConfig(morning="8点")
     assert OwnerChatConfig(morning="8:05").morning == "08:05"
+    with pytest.raises(ValueError):
+        OwnerChatConfig(self_share_percent=101)
+
+
+def test_chat_times_and_focus_are_stable_and_spread_across_days(c):
+    policy = c.life.owner
+    times = []
+    for i in range(30):
+        now = NOW + timedelta(days=i)
+        slots = policy.chat_times(CHANNEL, now)
+        assert slots == policy.chat_times(CHANNEL, now + timedelta(hours=1))
+        assert len(slots) == policy.cfg.max_per_day
+        assert all(b - a >= timedelta(minutes=120) for a, b in pairwise(slots))
+        assert all(not in_quiet(t, "00:30", "08:00") for t in slots)
+        times.extend(slots)
+    assert len({t.time() for t in times}) > 90
+    assert any(t.hour < 12 for t in times) and any(t.hour >= 20 for t in times)
+    assert policy.cfg.self_share_percent == 30
+    samples = [policy.share_self(CHANNEL, NOW + timedelta(minutes=i), "chat") for i in range(3000)]
+    assert 0.26 < sum(samples) / len(samples) < 0.34
+    policy.cfg.max_per_day = 0
+    assert not policy.chat_times(CHANNEL, NOW)
+
+
+def test_private_check_in_without_activities_or_greetings(c):
+    cfg = QQConfig(bot_account=BOT, owner_accounts=[OWNER], groups=["4000"])
+    policy = c.life.owner
+    policy.cfg.greetings = False
+    policy.cfg.self_share_percent = 0
+    c.config.life.activities.enabled = False
+    first, second, third, last = policy.chat_times(CHANNEL, NOW)
+    bot = QQBot(c, cfg, client=FakeClient(), clock=lambda: first)
+    try:
+        c.brain.reply = "在忙什么呢？"
+        asyncio.run(_tick(bot))
+        assert [a for a, _ in bot.client.sent] == ["send_private_msg"]
+        assert bot.client.sent[0][1]["user_id"] == int(OWNER)
+        assert "对方的近况" in c.sub.requests[-1][-1].content
+        assert not c.fake_life.calls
+        assert policy.chat_due(c.owner_id, CHANNEL, second) is None  # 没回不追问
+        owner_says(c, "刚有空", third - timedelta(minutes=2))
+        assert policy.chat_due(c.owner_id, CHANNEL, third) is None  # 刚聊过
+        assert policy.chat_due(c.owner_id, CHANNEL, last) == "check_in"
+        assert policy.chat_due(c.owner_id, CHANNEL, last + timedelta(minutes=20)) is None
+        policy.cfg.enabled = False
+        assert policy.chat_due(c.owner_id, CHANNEL, last) is None
+    finally:
+        bot.close()
+
+
+def test_declined_chat_does_not_repeat_and_self_share_needs_no_activity(c):
+    policy = c.life.owner
+    policy.cfg.greetings = False
+    c.config.life.activities.enabled = False
+    first, second, *_ = policy.chat_times(CHANNEL, NOW)
+    c.brain.reply = "【不回复】"
+    assert c.owner_chat(c.owner_id, CHANNEL, first) == (None, [])
+    assert c.owner_chat(c.owner_id, CHANNEL, first + timedelta(minutes=1)) == (None, [])
+    assert len(c.sub.requests) == 1
+    policy.cfg.self_share_percent = 100
+    c.brain.reply = "我喜欢今天读到的那一句。"
+    reply, images = c.owner_chat(c.owner_id, CHANNEL, second)
+    assert reply and not images and reply.event.meta["proactive"] == "share"
+    assert "自己的近况" in c.sub.requests[-1][-1].content
+
+
+def test_evening_uses_earlier_dm_plans_and_updates_with_original_roles(c):
+    c.life.owner.cfg.self_share_percent = 0
+    morning = local(2026, 10, 27, 8)
+    owner_says(c, "今天要去交设计稿", morning)
+    owner_says(c, "交稿改期了", morning + timedelta(minutes=30))
+    for i in range(25):
+        owner_says(c, f"闲聊{i}", morning + timedelta(hours=2, minutes=i))
+    c.observe(body="qq", channel="private:3000", account="3000", text="别人的计划", now=morning)
+    c.greet(person_id=c.owner_id, body="qq", channel=CHANNEL, kind="night",
+            now=local(2026, 10, 27, 22))
+    messages = c.sub.requests[-1]
+    history = [m.content for m in messages if m.role == "user"]
+    assert "08:00" in history[0] and "今天要去交设计稿" in history[0]
+    assert "改期了" in history[1]
+    assert all("别人的计划" not in m.content for m in messages)
+    assert "晚安" in messages[-1].content and "不预设结果" in messages[-1].content
+    assert "今天要去交设计稿" not in messages[-1].content
+
+
+def test_close_owner_style_only_in_authenticated_qq_dm(c):
+    c.config.qq.owner_accounts = [OWNER]
+    other = c.people.ensure("qq", "3000", "友人")
+    c.people.set_familiarity(other, "亲近")
+
+    def check(pid, channel, expected, body="qq"):
+        bundle = c.context.build(person_id=pid, body=body, channel=channel, query="你好", now=NOW)
+        marker = "文学少女也有自己的脾气"
+        assert (marker in bundle.system_prompt) == expected
+        assert any(marker in m.content for m in bundle.session_messages) == expected
+
+    c.people.set_familiarity(c.owner_id, "熟络")
+    check(c.owner_id, CHANNEL, False)
+    c.people.set_familiarity(c.owner_id, "亲近")
+    check(c.owner_id, CHANNEL, True)
+    check(c.owner_id, "group:4000", False)
+    check(c.owner_id, CHANNEL, False, body="cli")
+    check(other, "private:3000", False)
+    check(other, CHANNEL, False)
+    c.greet(person_id=c.owner_id, body="qq", channel=CHANNEL, kind="night", now=NOW)
+    assert "文学少女也有自己的脾气" in c.sub.requests[-1][0].content

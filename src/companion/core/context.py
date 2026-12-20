@@ -84,7 +84,7 @@ _TALK_RULES = (
     + "- 只依据记忆与本线程实际发生的对话谈论过去；没有依据不编造，记不清就直说；"
     "记忆自然融入回复，不要逐条复述或说“根据我的记忆”。\n"
     "- 本轮给出的事实、任务状态与权限为最新状态，旧上下文中被纠正或失效的内容不再采用。\n"
-    "- 你不会过一会儿自己回来找人（后台任务和写入约定本的约定/提醒除外）；"
+    "- 随兴的主动聊天不能保证准时，别把它当成定时提醒；"
     "达成、修改或解除定期/定时约定时主动调用【约定】/【修改约定】/【解除约定】登记，"
     "未登记就不要口头承诺“等下来找你”“以后每天给你画”。\n"
     "- “[图片（没看）]”“[表情包（没看）]”表示没看到内容，不要猜测；"
@@ -134,6 +134,14 @@ FAMILIARITY_HINTS: dict[str, str] = {
         "被逗或被夸时也偶尔会嘴硬、打趣或露一点小得意（自然克制、不耍贫嘴）。"
     ),
 }
+
+_CLOSE_OWNER_STYLE = (
+    "和主人独处时，温柔安静的文学少女也有自己的脾气。"
+    "碰到在意的事，照自己的喜恶说，意见不同就直说哪里不同，不必总顺着对方。"
+    "被逗可以回敬一句，得意就承认，真被惹恼了可以短短说清哪句话让你不舒服，"
+    "不用立刻赔笑圆场。情绪要有来由，和好后就翻篇。"
+    "平常照旧，认真倾诉时先听，别故意抬杠、挖苦或用冷落逼人哄你。"
+)
 
 OPENINGS_HOURS = 24  # 从最近多久内她说过的话里取开头
 OPENINGS_COUNT = 12
@@ -235,6 +243,8 @@ class ContextAssembler:
             key=lambda e: e.ts,
         )
         dialogue, openings = self._recent(channel, now, show_image_refs, events=window_events)
+        if reply_mode == "initiative" and body == "qq" and channel.startswith("private:"):
+            dialogue = self._initiative_history(window_events, channel, now)
         matched_lexicon = self._match_lexicon(query, dialogue, channel=channel, now=now)
 
         qq_group = body == "qq" and channel.startswith("group:")
@@ -551,6 +561,32 @@ class ContextAssembler:
         openings = latest[:OPENINGS_COUNT][::-1]  # 去重后最近的几个，按时间先后排
         return [self._as_message(e, show_refs) for e in dialogue], openings
 
+    def _initiative_history(
+        self, events: list[Event], channel: str, now: datetime
+    ) -> list[ChatMessage]:
+        """保留一天内较早的计划和后续对话。原话保留原角色，不拼进系统指令。"""
+        since = now - timedelta(days=1)
+        history = [
+            e for e in events
+            if e.body == "qq" and e.channel == channel and e.ts >= since
+        ]
+        # 最近的进展优先，再给早些时候的安排和她已经问过的事留位置。
+        earlier = history[:-20]
+        plan_words = r"今天|明天|一会|待会|等下|上午|下午|晚上|打算|准备|得去|要去|计划|取消|改期"
+        plans = [
+            e for e in earlier
+            if e.meta.get("proactive") or (
+                e.actor.person_id != SELF_ID
+                and re.search(plan_words, e.content)
+            )
+        ]
+        messages = []
+        for e in plans[-10:] + history[-20:]:
+            msg = self._as_message(e)
+            content = f"[{e.ts.astimezone():%m-%d %H:%M}] {msg.content[:300]}"
+            messages.append(ChatMessage(msg.role, content, event_id=e.id))
+        return messages
+
     def _as_message(self, e: Event, show_refs: bool = False) -> ChatMessage:
         refs = image_refs(e.meta, e.content) if show_refs else []
         note = f"（图片编号：{'、'.join(refs)}）" if refs else ""
@@ -698,12 +734,14 @@ class ContextAssembler:
             prompt = render()
         return prompt
 
-    @staticmethod
     def _person_block(
+        self,
         person: Person | None,
         person_id: str,
         facts: list[Fact],
         shared: list[Episode],
+        body: str,
+        channel: str,
     ) -> str:
         who = person.names[0] if person and person.names else person_id
         sections: list[str] = []
@@ -711,6 +749,14 @@ class ContextAssembler:
             also = "、".join(person.names[1:])
             fam = person.familiarity or "初识"
             fam_line = f"当前熟络度：{fam}——{FAMILIARITY_HINTS.get(fam, FAMILIARITY_HINTS['初识'])}"
+            if (
+                fam == "亲近" and body == "qq" and self.qq is not None
+                and any(
+                    channel == f"private:{account}" and account in person.accounts.get("qq", [])
+                    for account in self.qq.owner_accounts
+                )
+            ):
+                fam_line += "\n" + _CLOSE_OWNER_STYLE
             profile = _clean_markdown(person.body)
             sections.append(
                 _section(
@@ -780,7 +826,7 @@ class ContextAssembler:
                     event_id=f"shared:{e.id}",
                 )
             )
-        person_sec = self._person_block(person, person_id, facts, shared)
+        person_sec = self._person_block(person, person_id, facts, shared, body, channel)
         if person_sec:
             blocks.append(_state_msg(f"person:{person_id}", person_sec))
         # 按天分桶允许跨日/压缩后重新唤起记忆与词典，同时避免同日重复刷屏
@@ -858,7 +904,7 @@ class ContextAssembler:
         scene = _SCENES.get(body, f"在{body}上")
         place = "群聊" if channel.startswith("group:") else "私聊"
         sections: list[str] = [
-            self._person_block(person, person_id, facts, shared),
+            self._person_block(person, person_id, facts, shared, body, channel),
         ]
         if recalled:
             lines = [self._format_recalled_line(r) for r in recalled]
