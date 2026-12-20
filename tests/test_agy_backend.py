@@ -86,13 +86,18 @@ def test_agy_round_trip_and_usage(tmp_path, monkeypatch):
         res = backend.chat(MESSAGES, observer=lambda m, p: observed.append((m, p)))
         assert res.text == "我在呢，怎么啦"
         assert res.backend == "subscription"
-        assert res.model == "gemini-4-hydrogen-medium"
+        assert res.model == "gemini-helium-medium"
         assert res.input_tokens == 120 and res.output_tokens == 24
         assert any(m == "usage/updated" and p["cachedReadTokens"] == 80 for m, p in observed)
         lines = log_path.read_text("utf-8").splitlines()
-        methods = [json.loads(line).get("method") for line in lines]
-        assert "session/set_config_option" in methods
-        assert "session/close" in methods  # 临时会话用完关闭
+        requests = [json.loads(line) for line in lines]
+        options = {
+            r["params"]["configId"]: r["params"]["value"]
+            for r in requests if r.get("method") == "session/set_config_option"
+        }
+        assert options["model"] == "gemini-helium"
+        assert options["thought_level"] == "medium"
+        assert any(r.get("method") == "session/close" for r in requests)  # 临时会话用完关闭
     finally:
         backend.close()
 
@@ -178,12 +183,11 @@ def test_agy_policy_change_and_missing_session_retire(tmp_path, monkeypatch):
         b1.sessions.close()  # type: ignore[union-attr]
         b1.close()
 
-    # 切换 model / effort（policy 变更）→ 自动退休旧会话，重建新会话
+    # 从 Hydrogen 切到默认 Helium，思考强度不变，也应重建旧会话。
     b2 = AgyBackend(
         command=[sys.executable, FAKE_AGY],
         workdir=tmp_path,
-        model="gemini-4-hydrogen",
-        effort="high",
+        effort="medium",
         sessions=ChatSessions(db),
         timeout=10.0,
     )
@@ -222,7 +226,8 @@ def test_agy_set_model_fallback_and_image_input(tmp_path, monkeypatch):
         res = backend.chat([ChatMessage("user", "看看图", images=(img,))])
         assert res.text == "我看到了 1 张图"
         reqs = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
-        assert any(r.get("method") == "session/set_model" for r in reqs)
+        switch = next(r for r in reqs if r.get("method") == "session/set_model")
+        assert switch["params"]["modelId"] == "gemini-helium-medium"
         prompt_msg = next(r for r in reqs if r.get("method") == "session/prompt")
         blocks = prompt_msg["params"]["prompt"]
         assert blocks[1]["type"] == "image" and blocks[1]["mimeType"] == "image/png"
@@ -306,7 +311,7 @@ def test_resolve_agy_command_and_factory(tmp_path, monkeypatch):
     gw = build_gateway(cfg)
     try:
         assert isinstance(gw.subscription, AgyBackend)
-        assert gw.subscription.model == "gemini-4-hydrogen"
+        assert gw.subscription.model == "gemini-helium"
         assert gw.subscription.effort == "medium"
         assert (tmp_path / ".gemini" / "baiying-agy" / "settings.json").is_file()
     finally:

@@ -56,7 +56,7 @@
 | **AD-06** | **持久会话指纹隔离** | [sessions.py](file:///e:/04AI/Agent/src/companion/models/sessions.py) 中的 `policy` 哈希必须把 `provider`（`"codex"` / `"agy"`）与核心配置纳入计算。切换底座时自动触发 `policy-change` 退休旧线程，由近 24 小时事件安全重建新会话，严禁把 Codex 的 `thread_id` 拿去给 AGY `resume`。 |
 | **AD-07** | **配额检测与自主活动双模式** | AGY 没有 Codex 的 `account/rateLimits/read` 5h/7d 百分比 JSON-RPC 时，网关支持“被动 429 / quota 错误冷却 + 自动切兜底”；[activities.py](file:///e:/04AI/Agent/src/companion/life/activities.py) 与 [life/core.py](file:///e:/04AI/Agent/src/companion/life/core.py) 在保留 Codex 5h 窗口收尾模式的同时，新增不依赖窗口百分比的“每日次数上限 + 最小间隔 + 主通道健康”触发模式。 |
 | **AD-08** | **目录隔离与黑名单扩充** | 白璎的 AGY 子进程必须与主人日常开发用的 Antigravity/AGY 配置、MCP、插件、会话彻底隔离；同步更新 [agent.py](file:///e:/04AI/Agent/src/companion/skills/agent.py) 的 `default_deny()`，将 `~/.gemini`、`%APPDATA%\Antigravity`、`%LOCALAPPDATA%\Antigravity` 加入黑名单，防止助手读取主人登录态或历史工作记忆。 |
-| **AD-09** | **默认模型、思考强度与人设验收标准** | AGY 底座默认使用 **Gemini 4 Hydrogen（`gemini-4-hydrogen`）**，默认思考强度为 **中等（`medium`）**，并在本机控制台「设置」中开放模型与思考强度档位可调。切换核心动因之一是改善近期 GPT 模型回复略显生硬的问题；重放验收标准以**自然贴合白璎四层人格、熟络度分寸与末尾动作标记正确性**为准，**不强行向 GPT 历史回复对齐**。 |
+| **AD-09** | **默认模型、思考强度与人设验收标准** | AGY 底座默认使用 **Gemini Helium（`gemini-helium`）**，默认思考强度为 **中等（`medium`）**，并在本机控制台「设置」中开放模型与思考强度档位可调。切换核心动因之一是改善近期 GPT 模型回复略显生硬的问题；重放验收标准以**自然贴合白璎四层人格、熟络度分寸与末尾动作标记正确性**为准，**不强行向 GPT 历史回复对齐**。 |
 | **AD-10** | **联网检索与读网页策略** | **最终拍板：现阶段联网检索（`【搜索】`、`【打开】` 及后台 `lexicon_learn` 自动查梗）全部继续走 DeepSeek Search / Fetch API，不做改动。**<br>实测依据：DeepSeek 单次 \$0.00075、1～2s 返回结构化摘要且在云端抓网页，无本机 SSRF 风险并保留 [search.py](file:///e:/04AI/Agent/src/companion/skills/search.py) 的 `touched_local` 防外泄护栏；而 `agy` 无远端网页抓取工具（读 URL 会调本机 `run_command`），且单次搜索约 12.6s、占主订阅额度。后续若仅需把 `【搜索】` 迁至订阅，再按隔离临时会话方案增量评估。 |
 
 ---
@@ -77,7 +77,7 @@
    - 上线前确认在 Antigravity 设置中关闭模型训练/数据收集。
    - 跑团 KP 私有模组（[narrator.py](file:///e:/04AI/Agent/src/companion/trpg/narrator.py) `namespace == "kp"`）、主人屏幕截图与剪贴板（[desktop.py](file:///e:/04AI/Agent/src/companion/skills/desktop.py)）必须继续走 `session_key=None` 的隔离临时会话，绝不污染日内聊天主线程。
 5. **默认模型、思考强度（Thinking Level）与控制台可调**
-   - AGY 主底座默认使用 **`gemini-4-hydrogen` + 中等思考强度（`medium`）**，兼顾表达自然度、推理能力与响应速度。
+   - AGY 主底座默认使用 **`gemini-helium` + 中等思考强度（`medium`）**，兼顾表达自然度、推理能力与响应速度。
    - **要求**：在配置层与本机控制台「设置」中同时开放模型与思考强度档位可调（如 `low` / `medium` / `high` / `xhigh`），并保留按场景调节的扩展空间（日常聊天、后台任务、跑团、反思）。
 6. **人设口吻、末尾标记与 JSON Schema 验收标准（不强行对齐 GPT）**
    - 本次切换的核心原因之一正是近期 GPT 模型在日常对话中略显生硬，因此切换后**不以强行对齐 GPT 历史回复的措辞或节奏为目标**。

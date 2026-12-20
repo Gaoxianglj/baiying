@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 CONFIG_FILE = "config.toml"
 LOCAL_CONFIG_FILE = "config.local.toml"
 ENV_FILE = ".env"
+DEFAULT_AGY_MODEL = "gemini-helium"
 
 # 环境变量名 → 配置路径
 ENV_MAP: dict[str, tuple[str, ...]] = {
@@ -69,7 +70,7 @@ class SubscriptionConfig(_Section):
     effort: str = "low"  # 聊天要快，推理强度调低
     agy_command: str = "agy"  # Windows 下自动探测 %LOCALAPPDATA%\agy\bin\agy.exe
     agy_app_data_dir: str = "baiying-agy"  # 相对 ~/.gemini 的隔离目录名，不能为绝对路径
-    agy_model: str = "gemini-4-hydrogen"
+    agy_model: str = DEFAULT_AGY_MODEL
     agy_effort: Literal["low", "medium", "high", "xhigh"] = "medium"
     group_chat_backend: Literal["auto", "subscription", "fallback"] = "auto"
     switch_at_used_percent: float = 99.0  # 任一额度窗口用到这个百分比就切到兜底 API

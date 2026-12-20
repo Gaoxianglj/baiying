@@ -20,6 +20,7 @@ from dotenv import dotenv_values
 
 from companion.config import (
     CONFIG_FILE,
+    DEFAULT_AGY_MODEL,
     ENV_FILE,
     ENV_MAP,
     LOCAL_CONFIG_FILE,
@@ -84,7 +85,7 @@ FIELDS: list[SettingField] = [
     SettingField("models.subscription.effort", "Codex 推理强度", "select", "模型",
                  "聊天建议 low：更快、更省额度", options=["low", "medium", "high"]),
     SettingField("models.subscription.agy_model", "AGY 模型", "text", "模型",
-                 "默认 gemini-4-hydrogen；可选 gemini-4-neon / gemini-4-carbon / claude-sonnet-5-5 / claude-opus-5-5"),
+                 f"默认 {DEFAULT_AGY_MODEL}（氦），可选 gemini-4-hydrogen / gemini-4-neon / gemini-4-carbon / claude-sonnet-5-5 / claude-opus-5-5"),
     SettingField("models.subscription.agy_effort", "AGY 思考强度", "select", "模型",
                  "默认 medium；控制台可随时调节，保存后重启生效",
                  options=["low", "medium", "high", "xhigh"]),

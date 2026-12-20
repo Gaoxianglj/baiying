@@ -28,6 +28,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from companion import __version__
+from companion.config import DEFAULT_AGY_MODEL
 from companion.fs import atomic_write_text
 from companion.models.agy_mcp import LocalMcpBridge
 from companion.models.openai_compat import ChatMessage, ChatResult, ModelError
@@ -240,7 +241,7 @@ class AgyBackend(StdioJsonRpcProcess):
         command: list[str],
         workdir: Path,
         app_data_dir: str = "baiying-agy",
-        model: str = "gemini-4-hydrogen",
+        model: str = DEFAULT_AGY_MODEL,
         effort: str = "medium",
         timeout: float = 120.0,
         name: str = "subscription",
@@ -275,7 +276,7 @@ class AgyBackend(StdioJsonRpcProcess):
         workdir: Path,
         *,
         app_data_dir: str = "baiying-agy",
-        model: str = "gemini-4-hydrogen",
+        model: str = DEFAULT_AGY_MODEL,
         effort: str = "medium",
         settings_profile: Literal["talk", "image", "life"] = "talk",
         gemini_home: Path | None = None,
