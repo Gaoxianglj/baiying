@@ -9,9 +9,31 @@ from companion.config import DiceSkillConfig, SkillsConfig
 from companion.skills.base import SkillContext, SkillError, Skills
 from companion.skills.dice import Dice, Expression, check_spec, command, grade, percentile
 from companion.skills.native import NativeSkills
+from tests.test_trpg_host import qq_host
 from tests.test_qq import GROUP, bot, msg, run  # noqa: F401 -- fixture
 
 CTX = SkillContext("qq", "group:100", "person-a", False, False)
+
+
+def test_qq_inactive_dice_and_activation_gate(bot):  # noqa: F811
+    dice = next(s for s in bot.c.skills.all if isinstance(s, Dice))
+    for i, line in enumerate([".r d6", "/检定 50", "/骰记录", "/骰子帮助", "/行动 看看"]):
+        run(bot, msg(line, group=GROUP, mid=600+i, at_bot=True))
+    assert not bot.client.texts() and not bot.chat.requests and not dice.path.exists()
+    _, service, gm, pc, _ = qq_host(bot)
+    assert dice.allowed(pc)
+    service.execute(gm, "暂停")
+    plain = replace(gm, trpg_mentioned=False)
+    assert not dice.allowed(gm) and not bot.c.skills.can_use("团务", plain)
+    with pytest.raises(SkillError):
+        dice.run("掷骰", "d6", gm)
+    with pytest.raises(SkillError):
+        service.execute(plain, "续团")
+    run(bot, msg("/团 续团", user="2000", group=GROUP, mid=610))
+    run(bot, msg(".ra 50", group=GROUP, mid=611))
+    assert not bot.client.texts() and not dice.path.exists() and not service.active(pc)
+    run(bot, msg("/团 续团", user="2000", group=GROUP, mid=612, at_bot=True))
+    assert service.active(pc)
 
 
 class Draws:
@@ -175,6 +197,7 @@ def test_direct_command_recognition(text, expected):
 
 
 def test_qq_dice_command_bypasses_model_and_replay_keeps_one_roll(bot):  # noqa: F811
+    qq_host(bot)
     dice = next(s for s in bot.c.skills.all if isinstance(s, Dice))
     dice.randbelow = Draws([0, 5])
     run(bot, msg(".r 2d6+6", group=GROUP, mid=500))
@@ -189,6 +212,7 @@ def test_qq_dice_command_bypasses_model_and_replay_keeps_one_roll(bot):  # noqa:
 
 
 def test_qq_check_is_exact_and_no_other_group_can_read_history(bot):  # noqa: F811
+    qq_host(bot)
     dice = next(s for s in bot.c.skills.all if isinstance(s, Dice))
     dice.randbelow = Draws([0, 9, 0])
     run(bot, msg("/检定 49｜极难｜罚1｜侦查", group=GROUP, mid=500))
@@ -197,10 +221,11 @@ def test_qq_check_is_exact_and_no_other_group_can_read_history(bot):  # noqa: F8
     run(bot, msg("/骰记录", group="999", mid=501))
     assert len(bot.client.texts()) == 1
     run(bot, msg("/骰记录", mid=502))
-    assert "没有" in bot.client.texts()[-1]
+    assert len(bot.client.texts()) == 1
 
 
 def test_disabled_and_rate_limited_dice_do_not_sample(bot):  # noqa: F811
+    qq_host(bot)
     dice = next(s for s in bot.c.skills.all if isinstance(s, Dice))
     dice.randbelow = Draws([])
     bot.c.config.skills.dice.enabled = False
@@ -221,6 +246,7 @@ def test_model_can_find_dice_markers_without_enabling_native_shell(tmp_path):
 
 
 def test_qq_retry_after_delivery_failure_reuses_persisted_result(bot):  # noqa: F811
+    qq_host(bot)
     dice = next(s for s in bot.c.skills.all if isinstance(s, Dice))
     dice.randbelow = Draws([2])
     bot.client.replies["send_group_msg"] = TimeoutError("test connection failure")

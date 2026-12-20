@@ -839,6 +839,7 @@ class QQBot:
             private=src.message_type == "private",
             owner=owner,
             now=src.received_at,
+            trpg_mentioned=src.incoming.mentioned_self,
             notify=interim,
             ask=lambda question: self._ask_owner(src, question, active_loop),
             fetch_images=lambda message_id: asyncio.run_coroutine_threadsafe(

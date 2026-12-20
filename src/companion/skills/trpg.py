@@ -29,7 +29,12 @@ class Trpg(Skill):
     def enabled(self):
         return self.controller.config.trpg.enabled
 
+    def allowed(self, ctx):
+        return ctx.body != "qq" or ctx.private or ctx.trpg_mentioned or bool(self.controller.active(ctx))
+
     def run(self, marker, arg, ctx):
+        if not self.allowed(ctx):
+            raise SkillError("当前群未开团，筹备或开启请先 @白璎")
         if not self.enabled():
             raise SkillError("跑团功能已关闭")
         if marker == "筹备团":

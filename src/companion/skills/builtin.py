@@ -92,6 +92,7 @@ def build_skills(
     *,
     people: PeopleRegistry | None = None,
     appearance: AppearanceStore | None = None,
+    active_campaign=None,
 ) -> list[Skill]:
     sub = config.models.subscription
     img_cfg = config.skills.image
@@ -232,7 +233,7 @@ def build_skills(
         return sub.enabled
 
     return [
-        Dice(config.skills.dice, config.data_dir / "run" / "dice.sqlite"),
+        Dice(config.skills.dice, config.data_dir / "run" / "dice.sqlite", active_campaign=active_campaign),
         WebSearch(config.skills.search, config.models.fallback, gateway.ledger),
         ImageGen(
             config.skills.image,

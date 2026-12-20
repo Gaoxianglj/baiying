@@ -127,6 +127,7 @@ class SkillContext:
     resume_of: str = ""
     deadline: float | None = None
     request_id: str | None = None  # 真实骰子的请求幂等键；由QQ消息或原生工具编号产生。
+    trpg_mentioned: bool = False  # 只从本条 QQ 消息的真实 @ 段取得
     trpg_principal: str | None = None  # 仅服务器专用主持通道签发；绝不从工具/QQ参数反序列化。
     query: str = ""  # 当前要求，供权限范围内的文件发现使用。
     fetch_files: Callable[[str], list[dict]] | None = None  # 仅绑定当前QQ群的文件查找和取回。

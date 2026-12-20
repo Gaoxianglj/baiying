@@ -115,6 +115,10 @@ class Host:
         return campaign["state"].get("ai_kp", {}).get("enabled") is True
 
     @staticmethod
+    def is_activation(description):
+        return normalize(description) in RESUME | RESTORE
+
+    @staticmethod
     def is_control(description):
         return is_query(description) or normalize(
             description

@@ -46,13 +46,22 @@ class QQTrpgBridge:
             src.message_type == "private",
             src.user_id in bot.cfg.owner_accounts,
             now=bot.now(),
+            trpg_mentioned=src.incoming.mentioned_self,
             request_id="qq:" + src.message_id if src.message_id else None,
         )
+        campaign = await bot._trpg_call(bot.c.trpg.active, ctx)
+        if not campaign:
+            if direct_action:
+                return True
+            if not ctx.private and not ctx.trpg_mentioned:
+                return direct
+            if not direct and not bot.c.trpg.host.is_activation(text):
+                return False
         # 已授权AI主持的自然语言控制也要在暂停时识别；不进入普通聊天模型猜权限。
         if not direct or direct_action:
             host_text = text.split(" ", 1)[1] if direct_action else text
             try:
-                candidate = await bot._trpg_call(bot.c.trpg.service.campaign, ctx)
+                candidate = campaign or await bot._trpg_call(bot.c.trpg.service.campaign, ctx)
             except SkillError:
                 candidate = None
             if (
@@ -130,7 +139,6 @@ class QQTrpgBridge:
                 finally:
                     if not quick:
                         bot._trpg_busy.pop(busy_key, None)
-        campaign = await bot._trpg_call(bot.c.trpg.active, ctx)
         role = bot.c.trpg.service.role(campaign, ctx) if campaign else "observer"
         if not direct:
             if not campaign or not bot.c.config.trpg.auto_route:

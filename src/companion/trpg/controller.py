@@ -15,6 +15,7 @@ from companion.trpg.setup import Setup
 from companion.trpg.store import Store
 
 HELP = """跑团模式
+群聊未开团或已暂停时，请 @白璎 办理筹备、开团、续团和恢复确认。骰子仅在本聊天开团后可用。
 /团 创建 团名（主人操作）
 /团 成员 QQ号 player/kp/observer（本团KP操作）
 /团 建卡 角色名｜角色卡数据（也可在控制台录入）

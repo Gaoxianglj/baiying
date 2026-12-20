@@ -629,6 +629,9 @@ class Service:
                     spec["campaign_version"] += 1
                     conn.execute("UPDATE checks SET spec=? WHERE id=?", (dump(spec), row["id"]))
             if operation in {"开团", "续团"}:
+                if campaign["body"] == "qq" and campaign["channel"].startswith("group:"):
+                    if ctx.channel != campaign["channel"] or not ctx.trpg_mentioned:
+                        raise SkillError("请在原群里 @白璎 开团或续团")
                 if state.get("needs_confirmation"):
                     raise SkillError("这是恢复草案，请先核对并执行 /团 确认恢复")
                 if not state["scene"] or not any(

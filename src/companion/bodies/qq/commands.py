@@ -24,6 +24,9 @@ class QQCommandHandler:
 
     async def dice_command(self, src: Source, marker: str, arg: str) -> None:
         bot = self.bot
+        scope = SkillContext("qq", src.channel, "", src.message_type == "private", False)
+        if not await bot._trpg_call(bot.c.trpg.active, scope):
+            return
         # 在抽样前执行原有发言频率限制；暂停时不暗中掷骰、不积攒待重投结果。
         if not bot._can_send():
             return

@@ -240,6 +240,7 @@ class Companion:
         self._last_sticker: dict[str, datetime] = {}
         self._rng = random.Random()
         self.reminders: PromiseBook = ReminderBook(config.data_dir / "reminders.json")
+        self.trpg = TrpgController(config)
         if skills is None:
             skills = build_skills(
                 config,
@@ -249,6 +250,7 @@ class Companion:
                 self.media,
                 people=self.people,
                 appearance=self.appearance,
+                active_campaign=self.trpg.active,
             )
         self.tasks = TaskBook(config.data_dir / "run" / "tasks.json")
         self.background_gateway_factory = lambda: build_gateway(self.config, task_mode=True)
@@ -263,7 +265,6 @@ class Companion:
             config=config.lexicon,
             search_fn=self._lexicon_search,
         )
-        self.trpg = TrpgController(config)
         self.trpg.person_resolver = lambda account: self.people.ensure("qq", account)
         self.trpg.narrator.persona_provider = lambda: (
             "\n".join(
@@ -293,6 +294,7 @@ class Companion:
                     self.media,
                     people=self.people,
                     appearance=self.appearance,
+                    active_campaign=self.trpg.active,
                 ),
                 Trpg(self.trpg),
             ],

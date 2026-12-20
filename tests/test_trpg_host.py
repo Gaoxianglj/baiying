@@ -385,8 +385,13 @@ def test_qq_player_can_resume_without_becoming_kp_and_ooc_still_chats(bot):  # n
         camp = s.campaign(gm, conn=conn)
         camp["state"]["needs_confirmation"] = True
         Store.save(conn, camp)
+    run(bot, msg("继续跑团", user="3000", group="4000", mid=898))
+    assert s.campaign(pc)["status"] == "paused" and not bot.client.texts()
     for index, text in enumerate(["继续跑团", "确认继续", "看看桌子", "查看状态", "暂停跑团"], 900):
-        run(bot, msg(text, user="3000", group="4000", mid=index))
+        if index == 901:
+            run(bot, msg("确认继续", user="3000", group="4000", mid=899))
+            assert s.campaign(pc)["status"] == "paused"
+        run(bot, msg(text, user="3000", group="4000", at_bot=index < 902, mid=index))
     texts = "\n".join(bot.client.texts())
     assert "确认继续" in texts and "白璎已接手主持" in texts and "桌子上没有新东西" in texts
     assert not bot.chat.requests

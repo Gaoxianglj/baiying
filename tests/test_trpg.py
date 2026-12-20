@@ -12,7 +12,7 @@ from companion.trpg.policy import protect, registry
 from tests.fakes import scripted_gateway
 from tests.test_qq import bot, msg, run  # noqa: F401
 
-GM = SkillContext("qq", "group:100", "gm", False, True)
+GM = SkillContext("qq", "group:100", "gm", False, True, trpg_mentioned=True)
 PC = replace(GM, person_id="player", owner=False)
 OTHER = replace(PC, person_id="observer")
 
@@ -300,8 +300,8 @@ def test_concurrent_duplicate_command_is_applied_once(game):
 
 
 def test_regular_qq_still_works_and_trpg_status_needs_no_model(bot):  # noqa: F811
-    run(bot, msg("/团 创建 团名", user="2000", group="4000", mid=900))
-    run(bot, msg("/团 状态", user="2000", group="4000", mid=901))
+    run(bot, msg("/团 创建 团名", user="2000", group="4000", at_bot=True, mid=900))
+    run(bot, msg("/团 状态", user="2000", group="4000", at_bot=True, mid=901))
     assert not bot.chat.requests
     assert any("团名" in t for t in bot.client.texts())
 

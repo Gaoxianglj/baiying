@@ -262,11 +262,15 @@ class Dice(Skill):
     }
 
     def __init__(self, cfg: DiceSkillConfig, path: Path,
-                 randbelow: Callable[[int], int] = secrets.randbelow) -> None:
+                 randbelow: Callable[[int], int] = secrets.randbelow, *, active_campaign=None) -> None:
+        self.active_campaign = active_campaign
         self.cfg, self.path, self.randbelow = cfg, path, randbelow
 
     def enabled(self) -> bool:
         return self.cfg.enabled
+
+    def allowed(self, ctx):
+        return ctx.body != "qq" or self.active_campaign is None or bool(self.active_campaign(ctx))
 
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -283,6 +287,8 @@ class Dice(Skill):
         return {**dict(row), "result": json.loads(row["result"])}
 
     def run(self, marker: str, arg: str, ctx: SkillContext) -> SkillResult:
+        if not self.allowed(ctx):
+            raise SkillError("本聊天未开团，不能掷骰或检定")
         if not self.enabled():
             raise SkillError("骰子功能已关闭")
         if ctx.stop_event and ctx.stop_event.is_set():
