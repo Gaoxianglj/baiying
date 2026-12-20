@@ -103,7 +103,7 @@ def test_native_prompt_eliminates_duplication_and_dynamic_gating(tmp_path: Path)
         full_prompt, _ = c.skills.prompt_parts(ctx, native_tools=False)
         native_prompt, _ = c.skills.prompt_parts(ctx, native_tools=True)
         assert len(native_prompt) < len(full_prompt) * 0.30
-        assert "roll_dice(掷骰)" in native_prompt
+        assert "roll_dice(掷骰)" not in native_prompt  # 当前群没有活跃团
         assert "export_file(转存文件)" in native_prompt
         assert "read_pdf_pages(读页)" in native_prompt
         assert "【转存文件：" not in native_prompt

@@ -267,7 +267,9 @@ def test_background_worker_really_has_trpg_tools(bot):  # noqa: F811
         ['【筹备团：{"action":"准备","name":"后台筹备示例"}】', "【任务完成：新团草案已经建立】"]
     )
     bot.c.background_gateway_factory = lambda: scripted_gateway(lambda *_: next(answers))[0]
-    ctx = SkillContext("qq", "group:4000", bot.c.people.ensure("qq", "2000"), False, True)
+    ctx = SkillContext(
+        "qq", "group:4000", bot.c.people.ensure("qq", "2000"), False, True, trpg_mentioned=True
+    )
     ctx.task_id = bot.c.tasks.create("background_tasks", "任务", "建立新团草案", ctx)
     result = bot.c._background_work("建立新团草案", ctx)
     assert result.ok
